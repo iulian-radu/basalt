@@ -495,6 +495,8 @@ private:
     /// a running mean that sets the bus share of both planners.
     void measure_link(int c);
     double link_gbps_ = 0.0;
+    double main_sm_hz_ = -1.0;   ///< the main card's SMs x clock (between_rows_peer); -1 until it is read
+    int between_rows_said_ = 0;   ///< the part size the log named last
     int64_t link_n_ = 0;
     double bt_draft{};
     int64_t bt_slotwin{};
@@ -754,6 +756,7 @@ private:
     uint64_t slot_room_wanted(int b, int64_t positions);
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
     std::optional<uint64_t> own_chunk_shortfall(int64_t chunk);   ///< no result if the prompt cannot use owned buffers
+    int between_rows_peer();   ///< prompt_read.cpp: the part of a read between the slots' windows, with a peer (between_part.hpp)
     int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
     std::vector<basalt::model::ModelSession::CardKv> slot_kv_by_card(int b);
     /// each card's KV floor pages no session maps (its reservoir's free pages)

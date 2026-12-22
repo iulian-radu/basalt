@@ -1,9 +1,11 @@
 // src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
+#include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "between_part.hpp"
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
 #include "tp_prompt_coord.hpp"
@@ -310,6 +312,48 @@ std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk) {
     const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
     const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + kOwnHeadroom;
     return own_buffers_fit(free_now, floor, need) ? 0 : floor + need - std::min<uint64_t>(free_now, floor + need);
+}
+
+// The estimate follows what the main card holds now: conversations' cells take cache slots, and each expert that leaves the
+// card streams in every part. It uses the start's link rate and the card's maximum clock, no measured part, so timing noise
+// does not move the part size within a run, and with it the rounding of a prompt's K/V.
+int Engine::between_rows_peer() {
+    const int64_t experts = g.n_layers * g.n_expert;
+    // a chunk under the part streams the experts more than once a part; an expert without a RAM copy comes from the file
+    if (read_cap() < kBetweenRowsPeerLarge || pf_parts.size() != 1 || (int64_t) host_res.size() != experts ||
+        !src.complement_ready())
+        return kBetweenRowsPeer;
+    if (main_sm_hz_ < 0.0) main_sm_hz_ = basalt::core::device_rates(home_dev()).sm_hz;
+    BetweenPart p;
+    p.rows = kBetweenRowsPeerLarge;
+    p.macs_per_row = 3.0 * (double) (g.n_layers * g.n_expert_used * g.n_embd * g.n_ff);   // gate, up and down
+    p.link_bytes = main_link_gbps * 1e9;
+    p.sm_hz = main_sm_hz_;
+    int64_t lend_from = std::numeric_limits<int64_t>::max();   // the first slot the part would lend
+    if (own_chunk_shortfall(p.rows) != std::optional<uint64_t>(0)) {
+        p.lent_bytes = basalt::prefill::Prefill::bytes_needed(g, *pf_parts[0].ses, p.rows);
+        lend_from = xcache.slots() - part_slots(pf_parts[0], p.rows);
+    }
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    // a loan still out is back in the cache before the part lends again: its experts count once, in lent_bytes
+    std::vector<uint8_t> lent((size_t) experts, 0);
+    for (const auto& [i, slot] : pf_parts[0].lent) lent[(size_t) i] = 1;
+    for (int64_t i = 0; i < experts; ++i) {
+        const int64_t slot = host_res[(size_t) i];
+        if ((slot >= 0 && slot < lend_from) || lent[(size_t) i] != 0) continue;
+        const int64_t l = i / g.n_expert, e = i % g.n_expert;
+        int fd = -1;
+        uint64_t at = 0;
+        if (src.file_extent(l, e, fd, at)) return kBetweenRowsPeer;
+        if (slot < 0) p.missing_bytes += lay.blob_size(l, e);
+    }
+    const double pause = between_part_pause(p);
+    const int rows = between_rows_for_pause(pause);
+    if (rows != between_rows_said_ && pause >= 0.0)
+        basalt::log::info("basalt serve", "reads between the slots' windows: parts of %d tokens (a part of %d would pause them "
+                          "for about %.2f s; the limit is %.2f s)", rows, kBetweenRowsPeerLarge, pause, kBetweenPauseMax);
+    between_rows_said_ = rows;
+    return rows;
 }
 
 // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
