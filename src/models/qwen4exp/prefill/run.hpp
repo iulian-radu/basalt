@@ -31,6 +31,9 @@ struct Prefill::Run {
     struct Chunk;
     Run(Prefill& owner, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err)
         : owner(owner), tokens(tokens), n(n), pos0(pos0), err(err) {}
+    ~Run() {
+        if (m.pp && m.pp->share) m.pp->share->release_reduce();
+    }
     bool execute();
     bool finish();
     const uint8_t* remote_blob(int64_t l, int32_t e);

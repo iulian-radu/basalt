@@ -116,7 +116,7 @@ struct Prefill::Impl {
     uint8_t *grp_gu = nullptr, *grp_d = nullptr;
     std::vector<int32_t> bounds_host;
     std::unique_ptr<mmq::Context> mmq_ctx;
-    std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;
+    std::vector<int32_t> ids_host, slot_host, src_host, pair_host, cnt, off;
     // The pinned inputs are free for CPU results once every selected row has been quantized.
     float* cpu_rows = nullptr;
     size_t cpu_rows_n = 0;

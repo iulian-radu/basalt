@@ -204,6 +204,22 @@ void test_peer_exclusive_and_cpu_share() {
     const PeerDecision d_wc = balance_peer_layer(r, true, false, 32768, 128, 128 * 64, 200'000'000, 8192, act_bytes, c_cpu, 0.6);
     check(d_wc.best_s < d_nc.best_s && d_wc.take <= d_nc.take,
           "positive cpu_share must lower main RAM streaming cost and take no more peer experts");
+
+    // Peer-side reduction caps return rows at T when peer_rows >= 2 * T, lowering cost on PCIe-bound layers.
+    std::vector<PeerCand> c_raw, c_red;
+    for (int i = 0; i < 60; ++i) {
+        c_raw.push_back({i, 40, 2'500'000});
+        c_red.push_back({i, 40, 2'500'000});
+    }
+    PeerRates r_bw = r;
+    r_bw.link0 = 20e9;
+    r_bw.link1 = 12e9;
+    r_bw.peer_mmq_a = 5e-6;
+    r_bw.peer_mmq_b = 0.05e-6;
+    const PeerDecision d_raw = balance_peer_layer(r_bw, true, false, 32768, 128, 128 * 64, 150'000'000, 8192, 512ull * 2304ull, c_raw, 0.0, 0);
+    const PeerDecision d_red = balance_peer_layer(r_bw, true, false, 32768, 128, 128 * 64, 150'000'000, 8192, 512ull * 2304ull, c_red, 0.0, 512);
+    check(d_red.best_s < d_raw.best_s && d_red.take >= d_raw.take,
+          "peer-side reduction must lower cost when peer_rows >= 2 * T");
 }
 
 }  // namespace

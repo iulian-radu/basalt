@@ -34,7 +34,7 @@ bool Prefill::Run::Chunk::Experts::finish() {
     } else if (d16) {
         m.comb = HcCombine{reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, (int) K};   // the layer's hc write sums it
     } else {
-        moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, K, m.cs);
+        moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, K, m.cs, peer_acc, peer_lo, peer_hi);
     }
     return true;
 }

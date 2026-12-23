@@ -130,9 +130,10 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
                 if (!in_ahead) ram_bytes += eb;
             }
         }
+        const int64_t red_cap = (ppc->share && ppc->share->can_reduce((int) T)) ? T : 0;
         const PeerDecision dec = balance_peer_layer(
             ppc->rates, fp4_l, peer_excl, ppc->cap_rows, n_main_exp, main_comp_rows, ram_bytes,
-            N * (int64_t) sizeof(float), peer_act_payload_bytes(T, N), cands, cpu_share);
+            N * (int64_t) sizeof(float), peer_act_payload_bytes(T, N), cands, cpu_share, red_cap);
         for (int i = 0; i < dec.take; ++i) {
             on_peer[(size_t) cands[(size_t) i].expert] = 1;
             rows_peer += cands[(size_t) i].rows;
@@ -154,12 +155,14 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
             if (on_cpu[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
         m.off[(size_t) m.g->n_expert] = r;
     }
+    if (rows_peer > 0 && (int64_t) m.pair_host.size() < T * K) m.pair_host.resize((size_t) (T * K));
     std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
     for (int64_t i = 0; i < T * K; ++i) {
         const int32_t e = ids_h[(size_t) i];
         const int32_t p = fill[(size_t) e]++;
         slot_h[(size_t) i] = p;
         src_h[(size_t) p] = (int32_t) (i / K);
+        if (rows_peer > 0) m.pair_host[(size_t) p] = (int32_t) i;
     }
     if (grp_mapped) {
         copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);

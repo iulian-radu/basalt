@@ -94,11 +94,13 @@ struct PeerDecision {
 /// peer compute and return traffic, while spilling heavy-row experts to the main card.
 /// When `main_is_fp4` is true, `main_comp_rows` must already be padded per-expert via `peer_pad_fp4_rows`, and
 /// spilled peer candidates are padded the same way for main compute while return PCIe uses actual row counts.
+/// When `out_cap_rows > 0`, peer-side reduction (`PeerShare::Reduce`) activates once `peer_rows >= 2 * out_cap_rows`,
+/// capping returned rows at `out_cap_rows`.
 inline PeerDecision balance_peer_layer(const PeerRates& r, bool main_is_fp4, bool peer_exclusive, int64_t cap_rows,
                                        int64_t n_main_exp, int64_t main_comp_rows, uint64_t ram_bytes,
                                        int64_t out_row_bytes, uint64_t act_bytes,
                                        std::vector<PeerCand>& cands,
-                                       double cpu_share = 0.0) noexcept {
+                                       double cpu_share = 0.0, int64_t out_cap_rows = 0) noexcept {
     PeerDecision out;
     if (!r.valid() || cands.empty() || cap_rows <= 0) return out;
     std::sort(cands.begin(), cands.end(), [](const PeerCand& a, const PeerCand& b) {
@@ -134,7 +136,8 @@ inline PeerDecision balance_peer_layer(const PeerRates& r, bool main_is_fp4, boo
         const int spilled_exp = P - k;
         const int64_t spilled_comp_rows = total_peer_comp_rows - peer_comp_rows;
         const uint64_t spilled_bytes = total_peer_bytes - peer_bytes;
-        const double ret_bytes = (double) peer_rows * (double) out_row_bytes;
+        const bool reduced = out_cap_rows > 0 && peer_rows >= 2 * out_cap_rows;
+        const double ret_bytes = (double) (reduced ? out_cap_rows : peer_rows) * (double) out_row_bytes;
 
         // Main card H2D link carries GPU-streamed RAM misses, spilled peer experts, and returned rows.
         const double eff_stream = (double) ram_bytes * keep_ram + (double) spilled_bytes;
@@ -145,7 +148,13 @@ inline PeerDecision balance_peer_layer(const PeerRates& r, bool main_is_fp4, boo
         double t_peer = 0.0;
         if (k > 0) {
             const double t_peer_comp = r.peer_fixed + (double) k * r.peer_mmq_a + (double) peer_rows * r.peer_mmq_b;
-            t_peer = t_peer_act + std::max(t_peer_comp, ret_bytes / r.link1);
+            if (reduced) {
+                // PeerShare::Reduce accumulates all groups on peer, then transfers the reduced [T, N] sum back.
+                const double t_ret = ret_bytes / std::min(r.link0, r.link1);
+                t_peer = t_peer_act + t_peer_comp + t_ret;
+            } else {
+                t_peer = t_peer_act + std::max(t_peer_comp, ret_bytes / r.link1);
+            }
             // Under --peer-exclusive, spilled peer blobs D2H-stream concurrently with peer activation H2D and compete
             // on the peer's D2H link with return rows rather than waiting behind `t_peer_act`.
             if (peer_exclusive && spilled_bytes > 0)
