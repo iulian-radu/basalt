@@ -445,15 +445,17 @@ bool Runtime::batch_round() {
                 return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
             }
             const int total_act = (int) avail.size() + (int) split_pipe_->cur->slots.size();
+            const int round_cap = slot_session(avail[0]).round_rows(total_act);
+            const bool one_row_nodraft = round_cap == total_act && slot_session(avail[0]).max_window() > 1;
             std::vector<SlotWin> wins;
             std::vector<int> rows;
             int spec_cap = 0, per_slot_cap = 0;
             bool confident = false;
             const bool full = slot_session(avail[0]).full_draft_windows(total_act);
-            const int micro_cap = pipeline_job_cap(cap, (int) avail.size(), total_act, full);
+            const int micro_cap = pipeline_job_cap(std::min(cap, round_cap), (int) avail.size(), total_act, full);
             const int share = pipeline_share_slots((int) avail.size(), total_act, full);
-            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share, false);
-            const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
+            if (!one_row_nodraft) plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share, false);
+            const std::vector<std::vector<size_t>> groups = one_row_nodraft ? std::vector<std::vector<size_t>>{} : batch_groups(rows, cap);
             if (groups.size() == 1) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                 next_job->share = share;
@@ -596,8 +598,10 @@ bool Runtime::batch_round() {
     bool confident = false;
     plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
 
-    // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
-    if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
+    // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches,
+    // except when the model's round_rows policy intentionally drops to 1 row/slot without drafting (e.g. >= 16 slots).
+    const bool one_row_nodraft = slot_session(act[0]).round_rows(n_act) == n_act && slot_session(act[0]).max_window() > 1;
+    if (n_act >= 2 && !any_reading && !one_row_nodraft && all_act_pipe_ok()) {
         const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap);
         if (pgroups.size() == 2) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());

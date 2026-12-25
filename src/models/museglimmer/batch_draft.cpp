@@ -58,16 +58,20 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     }
     if (act.empty()) return {};
     // the passes run on the first block's session's stream, after every other session's own work; the main scratch's
-    // drafter buffers take one pass at a time
+    // drafter buffers take one pass at a time. When the 2-card split pipeline is active, stage 0 of the next microbatch
+    // may still be running on Card 0's main scratch (sh.ws / sh.mx_in / sh.mx_q / d.dact), while PipeHead is idle until
+    // stage 1 of that microbatch is launched — so route the drafter's workspace, combined pack, and head through PipeHead.
     Shared& sh = *sh_;
     DraftScratch& d = sh.draft;
+    SplitShared::PipeHead* const ph = (sh.split && sh.split->pipe.ready) ? &sh.split->pipe.head : nullptr;
+    const wg::Workspace& dws = ph ? ph->ws : sh.ws;
     const cudaStream_t s = ss[act[0].slot]->stream_;
     for (size_t a = 1; a < act.size(); ++a)
         if (cudaStreamSynchronize(ss[act[a].slot]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
     cudaStreamWaitEvent(s, sh.draft_done, 0);
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.
-    // Keep them in the context projection's idle BF16 buffer across passes when they fit one window.
+    // Keep them in the context projection's idle BF16 buffer (or PipeHead::act when pipelined) across passes when they fit one window.
     const bool combine = act.size() > (size_t) per && total <= sh.R && total <= wg::kRows;
     for (size_t a0 = 0; a0 < act.size(); a0 += (size_t) per) {
         const int S = (int) std::min<size_t>((size_t) per, act.size() - a0), R = S * B;
@@ -95,7 +99,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             spec::dflash2::Scratch<float> sc;
             sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
             sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
-            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h};
+            DraftOps ops{w, g_, d.act, d.xn, dws, s, d.act_h};
             spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
             // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
             const float* rows = d.x + E;
@@ -107,11 +111,12 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 }
                 rows = d.tmp;
             }
-            auto* packed = static_cast<uint16_t*>(combine ? d.dact : d.act);
+            auto* packed = static_cast<uint16_t*>(combine ? (ph ? ph->act : d.dact) : d.act);
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
             if (combine && end < act.size()) continue;
             const Mat& hm = m_.head();
-            product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
+            if (ph) head_product(*ph, hm, sh.hraw, hm.rows, Rh, packed, s);
+            else product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the
@@ -120,7 +125,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cs.fmt = wg::Format::Bf16;
             cs.K = E;
             cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
-            wg::gemm(cs, packed, Rh, sh.ws, s);
+            wg::gemm(cs, packed, Rh, dws, s);
         }
         for (size_t a = combine ? 0 : a0; a < end; ++a) {
             const Block& b = act[a];
@@ -183,6 +188,34 @@ void Session::batch_commit(const model::BatchView& v) {
         }
         kernels::attn_qk_prepare_segs(nullptr, d.dk, d.dv, nullptr, ops.layer(l).k_norm, sh.eps, sh.rope, d.cpos, 0, sh.n_kv, nullptr, ps, s,
                                       sh.head_dim, false, ds_->cells);
+    }
+}
+
+void Session::pipe_batch_commit(const model::BatchView& v, int chain, cudaStream_t s) {
+    const DraftWeights& w = m_.drafter();
+    const DraftGeometry& dg = w.g;
+    SplitShared::PipeState& p = sh_->split->pipe;
+    SplitShared::PipeHead& h = p.head;
+    const int R = v.w.rows, E = g_.n_embd;
+    wg::norm_pack(p.dacc[chain], w.hidden_norm, dg.eps, E, R, h.act, nullptr, s);
+    DraftOps ops{w, g_, h.act, nullptr, h.ws, s};
+    const spec::dflash2::Shape sh = draft_shape(g_);
+    kernels::PrepSegs ps;
+    ps.n = v.n;
+    for (int i = 0; i < v.n; ++i) {
+        ps.row0[i] = v.w.segs[(size_t) i].row0;
+        ps.cell0[i] = p.cpos_d[chain] + (size_t) ps.row0[i] * 3;
+    }
+    ps.row0[v.n] = R;
+    for (int l = 0; l < dg.layers; ++l) {
+        ops.kv(l, h.act, h.dk, h.dv, R);
+        for (int i = 0; i < v.n; ++i) {
+            DraftState& ds = *static_cast<Session*>(v.ss[i])->ds_;
+            ps.kc[i] = ds.dk[(size_t) l];
+            ps.vc[i] = ds.dv[(size_t) l];
+        }
+        kernels::attn_qk_prepare_segs(nullptr, h.dk, h.dv, nullptr, ops.layer(l).k_norm, sh.eps, sh.rope, p.cpos_d[chain], 0, sh.n_kv,
+                                      nullptr, ps, s, sh.head_dim, false, ds_->cells);
     }
 }
 

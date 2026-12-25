@@ -135,6 +135,22 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
     wg::gemm(c, act, rows, x.ws, st);
 }
 
+void Session::head_product(const SplitShared::PipeHead& h, const Mat& m, float* y, int64_t ld_y, int rows, const void* act,
+                           cudaStream_t st) {
+    if (m_.pack().mx8) {
+        bk::to_f32(static_cast<const uint16_t*>(act), h.mx_in, (int64_t) rows * m.K, st);
+        bk::native_quantize_q8_1(h.mx_in, h.mx_q, (int) m.K, rows, st);
+        bk::native_mxfp8_mmvq(m.w, h.mx_q, y, (int) m.K, (int) m.rows, rows, st);
+        return;
+    }
+    wg::Call c;
+    c.fmt = wg::Format::Nvfp4;
+    c.K = m.K;
+    c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
+    c.n = 1;
+    wg::gemm(c, act, rows, h.ws, st);
+}
+
 // An 8-bit pack's MLP over the bf16 rows in x.act into x.mlp: gate and up (the two halves of ffn_gate_up) in one launch on
 // one Q8_1 input, their SwiGLU rounded to Q8_1, then down.
 void Session::mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st) {
@@ -251,7 +267,8 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
 // layer's
 constexpr int64_t kWarmKeys = 8192;
 
-void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix, SplitGraph* share) {
+void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix, SplitGraph* share,
+                     float* tap_dacc) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
@@ -386,7 +403,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         }
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
-            if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
+            if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows, st, tap_dacc);
             else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
         }
     }
@@ -402,7 +419,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     sp.logit_bias = draws_.bias();
     history_len_ = r.history != nullptr ? r.history_len : 0;
     if (history_len_ > 0) {
-        const size_t n = (size_t) m_.verify_rows() * history_len_;
+        const size_t n = (size_t) std::max(m_.verify_rows(), rows) * history_len_;
         if (d_hist_len_ < n) {
             bool ok = true;
             d_hist_ = (int32_t*) alloc(n * 4, ok);
@@ -413,7 +430,13 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
             }
             d_hist_len_ = n;
         }
-        cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
+        if (const cudaError_t e = cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_,
+                                                  (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
+            e != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = std::string("sampling history copy failed: ") + cudaGetErrorString(e);
+            return nullptr;
+        }
     }
     sampling_ = sp;
     sp.row_offsets = offsets;

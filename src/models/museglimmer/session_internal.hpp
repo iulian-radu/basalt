@@ -133,7 +133,11 @@ public:
     model::Result decode_window(const model::DecodeRequest& r) override;
     /// The drafter's view of the target's states: tap j (0..kTaps-1) is the residual after layer kTapLayers[j], `rows`
     /// fp32 rows of n_embd at `x`, projected into the scratch's tap sum (drafter.cpp). A no-op without a drafter.
-    void drafter_tap(int j, const float* x, int rows);
+    void drafter_tap(int j, const float* x, int rows, cudaStream_t st = nullptr, float* dacc = nullptr,
+                     void* dact = nullptr, float* dtmp = nullptr, const wg::Workspace* ws = nullptr);
+    /// With 2-card split pipelining, finish Card 0 drafting before launching the next stage 1 so sh_->hraw stays uncontested.
+    bool split_pipeline_draft_on_stage1() const override { return true; }
+    bool split_pipeline_overlap_check() const override { return batch_stage0_capable(); }
 
     int batch_rows() const override { return sh_->R; }
     /// From kOneRowSlots running slots a round takes one row a slot, no drafts: the drafter's passes (a block of 16 rows
@@ -166,8 +170,23 @@ protected:
     bool batch_draw_together(const model::BatchView& v) override;
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
+        const core::OnDevice on(m_.device_of(0));
+        const Session& lead = *static_cast<const Session*>(v.ss[0]);
+        if (!lead.batch_take_ok_) {
+            err = lead.batch_take_err_.empty() ? "museglimmer: batch output copy failed" : lead.batch_take_err_;
+            return nullptr;
+        }
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
     }
+    bool batch_end(std::optional<cudaError_t> synced) override;
+    // 2-card split-pipeline hooks (batch_driver.hpp, split_forward.cpp)
+    bool batch_stage0_capable() const override;
+    cudaStream_t batch_stream_stage0() const override;
+    cudaStream_t batch_stream_stage1() const override;
+    bool batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) override;
+    bool batch_reserve_stage1(const model::DecodeRequest& r, std::string& err) override;
+    bool batch_forward_stage0(const model::BatchView& v, std::string& err) override;
+    bool batch_forward_stage1(const model::BatchView& v, std::string& err) override;
 public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -273,12 +292,13 @@ private:
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
+    void head_product(const SplitShared::PipeHead& h, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
     void body(int rows, int head, float* logits, bool tree = false, int64_t dma_prefix = 0);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0,
-                SplitGraph* share = nullptr);
+                SplitGraph* share = nullptr, float* tap_dacc = nullptr);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
@@ -308,6 +328,9 @@ private:
     bool tried_heads_ = false;
     int64_t mirrored_ = 0;   ///< [0, mirrored_) agrees with the ordinary cache
     void split_head_body(int rows, int head, float* logits);
+    void pipe_c0_body(int rows, int chain, cudaStream_t st);
+    void pipe_c1_body(int rows, int chain, cudaStream_t st);
+    void pipe_head_body(const model::BatchView& v, int chain, cudaStream_t st);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
@@ -315,6 +338,7 @@ private:
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
     void batch_commit(const model::BatchView& v);
+    void pipe_batch_commit(const model::BatchView& v, int chain, cudaStream_t s);
 
     MuseGlimmerModel& m_;
     const Geometry& g_;
@@ -355,6 +379,21 @@ private:
     bool adapted_ = false;                   // the rows staged last have adapters
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
+    bool in_stage0_ = false;                 // set by batch_reserve_stage0, consumed by batch_stage / batch_forward_stage0
+    int pipe_chain_ = 0;                     // pipeline slot (0/1) assigned in stage 0, consumed in stage 1
+    struct PendingTake {
+        Session* s = nullptr;
+        int64_t pos = 0;
+        const int32_t* tokens = nullptr;
+        int n_tokens = 0;
+        int head = 0;
+        bool commit_draft = false;
+    };
+    std::vector<Session*> active_batch_;     // sessions staged in the leader's in-flight batch (for stale rollback)
+    std::vector<PendingTake> pending_takes_; // deferred host bookkeeping committed in batch_end(cudaSuccess)
+    cudaStream_t batch_stream_ = nullptr;    // actual submission stream of the leader's active batch (for early-exit sync)
+    bool batch_take_ok_ = true;              // false when any batch_take async copy failed
+    std::string batch_take_err_;             // error text from a failed batch_take copy
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
 };
 

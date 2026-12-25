@@ -131,9 +131,16 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    in_stage0_ = false;
     keep_before(0);
     if (stale_) {
         err = stale().message;
+        return false;
+    }
+    const int head = r.row_tokens ? r.n_tokens : (r.next_token || r.logits) ? 1 : 0;
+    if (head > m_.verify_rows()) {
+        err = "museglimmer: window head rows (" + std::to_string(head) + ") exceed session capacity (" +
+              std::to_string(m_.verify_rows()) + ")";
         return false;
     }
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {
@@ -143,7 +150,109 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     return true;
 }
 
-bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) {
+bool Session::batch_stage0_capable() const {
+    return m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && !m_.kv_host_vmm() &&
+           sh_ && sh_->split && sh_->split->pipe.ready && sh_->blog && sh_->hraw && adapter_ < 0 && !stale_;
+}
+
+cudaStream_t Session::batch_stream_stage0() const {
+    return sh_ && sh_->split && sh_->split->pipe.ready ? sh_->split->pipe.c0_stream : stream_;
+}
+
+cudaStream_t Session::batch_stream_stage1() const {
+    return sh_ && sh_->split && sh_->split->pipe.ready ? sh_->split->pipe.head_stream : stream_;
+}
+
+bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) {
+    if (!batch_reserve(r, err)) return false;
+    const core::OnDevice on(m_.device_of(0));
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        err = "session stream failed";
+        return false;
+    }
+    in_stage0_ = true;
+    return true;
+}
+
+bool Session::batch_reserve_stage1(const model::DecodeRequest&, std::string&) { return true; }
+
+bool Session::batch_end(std::optional<cudaError_t> synced) {
+    if (!synced) {
+        const cudaStream_t st = batch_stream_ ? batch_stream_
+                              : (sh_ && sh_->split && sh_->split->pipe.head_stream ? sh_->split->pipe.head_stream : stream_);
+        if (st) {
+            const core::OnDevice on(m_.device_of(0));
+            cudaStreamSynchronize(st);
+        }
+    }
+    const bool ok = synced == cudaSuccess && batch_take_ok_;
+    if (ok) {
+        for (const PendingTake& pt : pending_takes_) {
+            Session& s = *pt.s;
+            s.hist_.resize((size_t) std::min<int64_t>(pt.pos, (int64_t) s.hist_.size()));
+            s.hist_.insert(s.hist_.end(), pt.tokens, pt.tokens + pt.n_tokens);
+            if (pt.commit_draft && s.ds_) note_commit(*s.ds_, pt.pos, pt.n_tokens);
+            s.head_rows_ = pt.head;
+        }
+    } else {
+        for (Session* s : active_batch_) s->stale_ = true;
+    }
+    pending_takes_.clear();
+    active_batch_.clear();
+    batch_stream_ = nullptr;
+    batch_take_ok_ = true;
+    batch_take_err_.clear();
+    return ok;
+}
+
+bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
+    active_batch_.clear();
+    active_batch_.reserve((size_t) v.n);
+    for (int i = 0; i < v.n; ++i) active_batch_.push_back(static_cast<Session*>(v.ss[i]));
+    pending_takes_.clear();
+    batch_stream_ = v.stream;
+    batch_take_ok_ = true;
+    batch_take_err_.clear();
+    if (in_stage0_) {
+        const auto clear_flag = [&] {
+            for (int i = 0; i < v.n; ++i) static_cast<Session*>(v.ss[i])->in_stage0_ = false;
+            active_batch_.clear();
+        };
+        const core::OnDevice on(m_.device_of(0));
+        for (int i = 0; i < v.n; ++i)
+            if (static_cast<const Session*>(v.ss[i])->adapter_ >= 0) {
+                clear_flag();
+                err = "adapters are not supported in the split pipeline";
+                return false;
+            }
+        SplitShared::PipeState& p = sh_->split->pipe;
+        const int chain = p.next_chain;
+        p.next_chain ^= 1;
+        pipe_chain_ = chain;
+        adapted_ = false;
+        const int R = x_->R;
+        int32_t* io = p.io_h[chain];
+        for (int i = 0; i < v.w.rows; ++i) {
+            io[i] = v.w.tokens[(size_t) i];
+            io[R + i] = v.w.positions[(size_t) i];
+        }
+        if (cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, v.stream) != cudaSuccess) {
+            clear_flag();
+            err = "split pipeline input copy failed";
+            return false;
+        }
+        if (ds_ && !no_context(v)) {
+            int32_t* h = p.cpos_h[chain];
+            for (int r = 0; r < v.w.rows; ++r) h[r * 3] = h[r * 3 + 1] = h[r * 3 + 2] = v.w.positions[(size_t) r];
+            if (cudaMemcpyAsync(p.cpos_d[chain], h, (size_t) v.w.rows * 3 * 4, cudaMemcpyHostToDevice, v.stream) != cudaSuccess) {
+                cudaStreamSynchronize(v.stream);
+                clear_flag();
+                err = "split pipeline drafter position copy failed";
+                return false;
+            }
+        }
+        return true;
+    }
     stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data(), &v);
     if (adapted_) key.push_back(1);
     if (m_.kv_host_vmm()) {
@@ -172,17 +281,32 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 }
 
 void Session::batch_take(const model::BatchView& v, int i) {
+    const core::OnDevice on(m_.device_of(0));
+    Session& lead = *static_cast<Session*>(v.ss[0]);
+    if (!lead.batch_take_ok_) return;
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
     const int h = v.head[i];
     const int64_t V = g_.n_vocab;
-    hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
-    if (ds_ && !no_context(v)) note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
-    head_rows_ = h;
+    lead.pending_takes_.push_back({this, r.pos, r.tokens, r.n_tokens, h, ds_ && !no_context(v)});
     if (h == 0) return;
-    cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
-    if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
+    if (const cudaError_t e = cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4,
+                                              cudaMemcpyDeviceToDevice, v.stream);
+        e != cudaSuccess) {
+        (void) cudaGetLastError();
+        lead.batch_take_ok_ = false;
+        lead.batch_take_err_ = std::string("museglimmer: batch logits copy failed: ") + cudaGetErrorString(e);
+        return;
+    }
+    if (r.logits) {
+        if (const cudaError_t e =
+                cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
+            e != cudaSuccess) {
+            (void) cudaGetLastError();
+            lead.batch_take_ok_ = false;
+            lead.batch_take_err_ = std::string("museglimmer: batch host logits copy failed: ") + cudaGetErrorString(e);
+        }
+    }
 }
 
 // Plain greedy draws have no per-slot inputs. When every row needs a pick, read the contiguous batch head once.
@@ -201,6 +325,10 @@ bool Session::batch_draw_together(const model::BatchView& v) {
 }
 
 bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
+    if (!batch_take_ok_) {
+        err = batch_take_err_.empty() ? "museglimmer: batch output copy failed" : batch_take_err_;
+        return false;
+    }
     bk::SamplerParams greedy;
     greedy.greedy = true;
     greedy.temperature = 0.f;

@@ -766,6 +766,19 @@ int main() {
               "hybrid auto 16-slot --kv-pool full never double-credits first slot pages");
         std::printf("   16-slot auto: kept=%d/%d, full_need=%llu <= room=%llu\n", kept, globals,
                     (unsigned long long) full_need, (unsigned long long) actual_room);
+        // Verify SplitPipe Card-0 scratch sizing accounts for head, MXFP8, and drafter double buffers.
+        mp.geo.draft.layers = 5;
+        mp.geo.draft.n_head = 32;
+        mp.geo.draft.n_kv = 2;
+        mp.geo.draft.hd = 128;
+        mp.geo.draft.n_ff = 13312;
+        mp.geo.draft.conv_group = 16;
+        mp.geo.draft.rank = 256;
+        const uint64_t pipe_nv4 = pipe_card0_bytes(mp.geo, 64, false, false);
+        const uint64_t pipe_mx8_nodraft = pipe_card0_bytes(mp.geo, 64, false, true);
+        const uint64_t pipe_mx8_draft = pipe_card0_bytes(mp.geo, 64, true, true);
+        check(pipe_nv4 > 0 && pipe_mx8_nodraft > pipe_nv4 && pipe_mx8_draft > pipe_mx8_nodraft,
+              "pipe_card0_bytes accounts for MXFP8 and drafter double-buffered scratch");
     }
     return fail ? 1 : 0;
 }
