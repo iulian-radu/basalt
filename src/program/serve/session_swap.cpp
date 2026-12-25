@@ -159,6 +159,8 @@ bool SessionRuntime::next_batch_window() {
             end_slot(b, "cancel");
             continue;
         }
+        // Drain any in-flight split pipeline before swap_in touches shared split streams or KV reclamation.
+        if (!drain_split_pipeline()) return false;
         if (!swap_in(b)) continue;   // a younger (smaller) one may still fit: do not wait behind it
     }
     std::vector<uint8_t> was = std::move(pool_ready_);

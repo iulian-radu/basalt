@@ -150,6 +150,11 @@ std::vector<std::pair<double, int>> SessionRuntime::pool_idle(int keep, bool sol
 /// Written from the session outside a window, the batch slots decode beside the write (write_beside); `failed`, when
 /// given, is set when one of those windows failed (the conversation has left VRAM then, too).
 bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
+    // Drain any in-flight split pipeline before parking captures/trims sessions on shared split streams.
+    if (!drain_split_pipeline()) {
+        if (failed) *failed = true;
+        return false;
+    }
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     const auto t0 = Clock::now();
     std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : live;
@@ -274,11 +279,16 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
 
 /// The slots other than b that hold a read that gave way (BYIELD) give the pool back the cells past the part they read:
 /// an admission backs its whole prompt, and the read's own backs the rest again when it goes on. True when cells left.
-bool SessionRuntime::pool_trim_partials(int b) {
+bool SessionRuntime::pool_trim_partials(int b, bool* failed) {
+    if (failed) *failed = false;
     bool left = false;
     for (int i = 0; i < (int) bs.size(); ++i) {
         const BSlot& sl = bs[(size_t) i];
         if (i == b || !sl.partial || sl.active) continue;
+        if (!drain_split_pipeline()) {
+            if (failed) *failed = true;
+            return false;
+        }
         basalt::model::ModelSession& s = *sessions_[(size_t) i];
         const std::string held = s.kv_pool_line();
         s.kv_trim((int64_t) sl.ids.size());
@@ -345,10 +355,12 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         if (r.ok() && yielded) s.kv_room_take();
         if (r.status != basalt::model::Status::Refused) return r;
     }
-    if (pool_trim_partials(b)) {
+    bool trim_failed = false;
+    if (pool_trim_partials(b, &trim_failed)) {
         r = s.kv_back(positions);
         if (r.status != basalt::model::Status::Refused) return r;
     }
+    if (trim_failed) return {basalt::model::Status::Error, kBesideFailed};
     bool noted = false;
     for (const auto& idle : pool_idle(b, solo)) {
         if (!noted) {

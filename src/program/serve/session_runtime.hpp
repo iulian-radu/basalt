@@ -175,7 +175,7 @@ public:
         return b >= 0 ? bs[(size_t) b].park_noted == bs[(size_t) b].idle_busy : solo_park_noted == solo_idle_busy;
     }
     bool pool_park(int b, bool yield, bool* failed = nullptr);
-    bool pool_trim_partials(int b);
+    bool pool_trim_partials(int b, bool* failed = nullptr);
     bool release_partials(int b);
     basalt::model::Result pool_admit(int b, int64_t positions);
     basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false);
