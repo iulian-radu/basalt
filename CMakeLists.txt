@@ -31,9 +31,15 @@ option(BASALT_BUILD_BENCH "Build microbenchmark executables when BUILD_TESTING i
 # Covers the project's own C++ and CUDA sources only; off by default so a newer compiler's new warning cannot break a user build.
 option(WERROR "Treat compiler warnings as errors" OFF)
 # Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120
-# allows a non-Blackwell card to serve as the expert tier, but adds build time.
+# allows a non-Blackwell card to serve as the expert tier (or secondary split card for models with split_ada),
+# but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
 option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
+# Architectures for targets that require the a-variant on Blackwell and also compile Ada (sm_89) fallbacks under PEER_ADA.
+set(BASALT_CUDA_ARCH_A_ADA ${BASALT_CUDA_ARCH_A})
+if(PEER_ADA)
+  list(APPEND BASALT_CUDA_ARCH_A_ADA 89-real)
+endif()
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
 # Test-only failure injection in the async loan return (env BASALT_TEST_LOAN_FAIL_BATCH); off in shipped builds.
 option(BASALT_TEST_INJECTION "Compile the loan-return failure-injection test hook" OFF)

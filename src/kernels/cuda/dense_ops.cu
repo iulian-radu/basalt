@@ -140,9 +140,21 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
     check("f32_rows_dot");
 }
 
+namespace {
+void require_gdn_sm90() {
+    int dev = 0, maj = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj < 9) {
+        basalt::log::error("basalt", "gdn_gating_proj: requires sm_90+ (got sm_%d on device %d)", maj * 10, dev);
+        std::exit(1);
+    }
+}
+}  // namespace
+
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
+    require_gdn_sm90();
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
@@ -155,6 +167,7 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
+    require_gdn_sm90();
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
