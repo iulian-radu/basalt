@@ -308,17 +308,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             const unsigned s1 = raw[r1 * C::kRowF + HD / 2 + d1 / kKvGroup4];
             const __half2 sc_h2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (s0 | (s1 << 8)), __NV_E4M3));
             const unsigned sc2 = *reinterpret_cast<const unsigned*>(&sc_h2);
-            unsigned out;
-            asm("{\n"
-                ".reg .b8 b;\n"
-                ".reg .b32 t;\n"
-                "cvt.u8.u32 b, %1;\n"
-                "cvt.rn.f16x2.e2m1x2 t, b;\n"
-                "mul.rn.f16x2 %0, t, %2;\n"
-                "}\n"
-                : "=r"(out)
-                : "r"(c0 | (c1 << 4)), "r"(sc2));
-            return out;
+            return kv4_decode2(c0 | (c1 << 4), sc2);
         } else {
             const unsigned u0 = raw[r0 * C::kRowF + d0], u1 = raw[r1 * C::kRowF + d1];
             if constexpr (KF == (int) KvType::F8) {

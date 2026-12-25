@@ -314,6 +314,8 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
             std::printf("  M=%4d:", M);
             for (int mi = 0; mi < 3; ++mi) {
                 mg::stq_set_prompt_mode(modes[mi]);
+                const mg::StqPromptMode eff = mg::stq_effective_prompt_mode();
+                if (mi > 0 && eff != modes[mi]) continue;   // skip duplicate fallback modes on < sm_120
                 for (int w = 0; w < 3; ++w) mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, c.rows, M, sc, st);
                 need_cuda(cudaStreamSynchronize(st), "warm");
                 constexpr int kIter = 10;
@@ -360,22 +362,39 @@ int main(int argc, char** argv) {
     mg::StqPromptScratch sc;
     mg::stq_prompt_scratch_init(sc, sc_buf, 2048, 6656, 19968);
 
+    int dev = 0, cc_major = 0;
+    need_cuda(cudaGetDevice(&dev), "get device");
+    need_cuda(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev), "get cc");
+    const bool has_mxfp8_stq = cc_major >= 12;
+    mg::stq_set_prompt_mode(mg::StqPromptMode::Mxfp8All);
+    const mg::StqPromptMode eff = mg::stq_effective_prompt_mode();
+    if (has_mxfp8_stq && eff != mg::StqPromptMode::Mxfp8All) {
+        std::fprintf(stderr, "FAIL: expected Mxfp8All effective mode on sm_%d\n", cc_major * 10);
+        return 1;
+    }
+    if (!has_mxfp8_stq && eff != mg::StqPromptMode::Fp16) {
+        std::fprintf(stderr, "FAIL: expected Fp16 fallback effective mode on sm_%d\n", cc_major * 10);
+        return 1;
+    }
+    if (!has_mxfp8_stq)
+        std::printf("note: sm_%d device has no MXFP8 STQ MMA; Hybrid/Mxfp8All requests dispatch to Fp16 fallback\n", cc_major * 10);
+
     test_all_rates(sc, st, mg::StqPromptMode::Fp16, "fp16->f32", 1e-3);
-    test_all_rates(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
-    test_all_rates(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
-    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
-    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
+    test_all_rates(sc, st, mg::StqPromptMode::Hybrid, has_mxfp8_stq ? "fp16->f16" : "hybrid->fp16-fallback", 2e-3);
+    test_all_rates(sc, st, mg::StqPromptMode::Mxfp8All, has_mxfp8_stq ? "mxfp8" : "mxfp8->fp16-fallback", has_mxfp8_stq ? 0.06 : 2e-3);
+    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Hybrid, has_mxfp8_stq ? "fp16->f16" : "hybrid->fp16-fallback", 2e-3);
+    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, has_mxfp8_stq ? "mxfp8" : "mxfp8->fp16-fallback", has_mxfp8_stq ? 0.06 : 2e-3);
     {   // the weight strips in the spare memory, wider than the pool's
         mg::StqPromptScratch wide = sc;
         void* spare = nullptr;
         wide.spare_bytes = (size_t) 2048 * 19968 * 4;
         need_cuda(cudaMalloc(&spare, wide.spare_bytes), "malloc spare");
         wide.spare = static_cast<uint8_t*>(spare);
-        test_row_and_chunk_invariance(wide, st, mg::StqPromptMode::Mxfp8All, "mxfp8, spare strips", 0.06);
+        test_row_and_chunk_invariance(wide, st, mg::StqPromptMode::Mxfp8All, has_mxfp8_stq ? "mxfp8, spare strips" : "mxfp8->fp16-fallback, spare strips", has_mxfp8_stq ? 0.06 : 2e-3);
         cudaFree(spare);
     }
     test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16, "fp16", 1.5e-3);
-    test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
+    test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, has_mxfp8_stq ? "hybrid-mxfp8" : "hybrid->fp16-fallback", has_mxfp8_stq ? 0.08 : 2e-3);
     if (bench) run_bench(sc, st);
 
     cudaFree(sc_buf);

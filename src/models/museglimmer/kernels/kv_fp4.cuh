@@ -37,10 +37,42 @@ __device__ __forceinline__ uint32_t kv4_code(float v) {
     return m | ((__float_as_uint(v) >> 31) << 3);
 }
 
+/// Two channels from one E2M1 code byte (low nibble first) and a packed fp16 scale pair `sc2`, as an fp16 pair.
+__device__ __forceinline__ unsigned kv4_decode2(uint32_t code_byte, unsigned sc2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    unsigned out;
+    asm("{\n"
+        ".reg .b8 b;\n"
+        ".reg .b32 t;\n"
+        "cvt.u8.u32 b, %1;\n"
+        "cvt.rn.f16x2.e2m1x2 t, b;\n"
+        "mul.rn.f16x2 %0, t, %2;\n"
+        "}\n"
+        : "=r"(out)
+        : "r"(code_byte), "r"(sc2));
+    return out;
+#else
+    // Branchless bitwise E2M1 -> FP16 (zero local memory / stack frame):
+    // m=0: 0x0000 (0.0); m=1: 0x3800 (0.5); m=2..7: 0x3800 + (m << 9) (1.0, 1.5, 2.0, 3.0, 4.0, 6.0).
+    auto e2m1_to_f16 = [](uint32_t c) -> unsigned short {
+        const uint32_t m = c & 7u;
+        const uint32_t mag = m == 0u ? 0u : (0x3800u + ((m >= 2u ? m : 0u) << 9));
+        return (unsigned short) (mag | ((c & 8u) << 12));
+    };
+    const __half2 t = __halves2half2(__ushort_as_half(e2m1_to_f16(code_byte & 15u)),
+                                     __ushort_as_half(e2m1_to_f16((code_byte >> 4) & 15u)));
+    const __half2 s = __halves2half2(__ushort_as_half((unsigned short) sc2),
+                                     __ushort_as_half((unsigned short) (sc2 >> 16)));
+    const __half2_raw r = __hmul2(t, s);
+    return (unsigned) r.x | ((unsigned) r.y << 16);
+#endif
+}
+
 /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3).x;
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     uint4 out;
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -58,6 +90,10 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
         : "r"(codes), "r"(sc2));
     return out;
+#else
+    return make_uint4(kv4_decode2(codes & 0xffu, sc2), kv4_decode2((codes >> 8) & 0xffu, sc2),
+                      kv4_decode2((codes >> 16) & 0xffu, sc2), kv4_decode2((codes >> 24) & 0xffu, sc2));
+#endif
 }
 
 }  // namespace basalt::models::museglimmer

@@ -54,6 +54,8 @@ enum class StqPromptMode {
 
 /// Active prompt mode (defaults to Mxfp8All).
 StqPromptMode stq_prompt_mode();
+/// Effective prompt mode on the current CUDA device (falls back to Fp16 below sm_120).
+StqPromptMode stq_effective_prompt_mode();
 /// Overrides the active prompt mode (for parity tests).
 void stq_set_prompt_mode(StqPromptMode mode);
 
