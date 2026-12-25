@@ -274,10 +274,10 @@ uint64_t ElasticArray::reclaimable(uint64_t bytes) const {
     return freed;
 }
 
-void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
+void ElasticArray::trim(uint64_t bytes, KvReservoir*, bool sync) {
     if (unusable_ || plain_ || !base_ || extents_.empty() || extents_.back().off < bytes) return;
     const OnDevice on_device(device_);
-    if (cudaDeviceSynchronize() != cudaSuccess) {   // a reader may still use what would go
+    if (sync && cudaDeviceSynchronize() != cudaSuccess) {   // a reader may still use what would go
         unusable_ = true;
         return;
     }

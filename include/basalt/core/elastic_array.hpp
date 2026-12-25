@@ -39,10 +39,10 @@ public:
     /// The device bytes ensure(bytes) backs from nothing (its rounding included), whatever is backed now; 0 for a plain
     /// array, which is backed whole from open.
     uint64_t span(uint64_t bytes) const;
-    /// Gives back the whole allocations that lie past `bytes` (the device is synchronised first); the address range stays.
-    /// Nothing is released when the device cannot be confirmed idle or the array's backing is uncertain.
-    /// With an active `reservoir` the pages go back to it (the floor first, the driver above it).
-    void trim(uint64_t bytes, KvReservoir* reservoir = nullptr);
+    /// Gives back the whole allocations that lie past `bytes` (the device is synchronised first when `sync` is true;
+    /// callers rolling back newly mapped, unpublished extents whose clear already synchronized may pass `sync = false`
+    /// to avoid device-wide synchronization while another thread is capturing a CUDA graph).
+    void trim(uint64_t bytes, KvReservoir* reservoir = nullptr, bool sync = true);
     /// The physical device bytes trim(bytes) would release (0 for a plain, unusable, or still-shared extent).
     uint64_t reclaimable(uint64_t bytes = 0) const;
     /// Best-effort unmap of all recorded VMM extents (including after the array becomes unusable) so physical

@@ -151,20 +151,23 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     uint64_t got = 0;
     bool ok = true;
     size_t done = 0;   // the caches this call grew whole
+    std::vector<uint64_t> prev_backed(arrays_.size(), 0);
     for (; done < arrays_.size(); ++done) {
         const uint64_t before = arrays_[done]->backed();
+        prev_backed[done] = before;
         ok = arrays_[done]->ensure(want_bytes(cell_[done], fixed_[done], positions, arrays_[done]->capacity()), keep_free, err, stream, &shared.reservoir);
         if (!arrays_[done]->host_vmm()) got += arrays_[done]->backed() - before;
         if (!ok) break;
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
     if (!ok) {
-        // the caches this call grew give their new pages back, so every cache backs `backed_` positions again (a failed
-        // first back keeps nothing a trim would not reach)
+        // The caches this call grew give their newly mapped, unpublished pages back (their clear already synced
+        // `stream` and no kernel has seen them), so avoid device-wide sync that would invalidate an active capture.
         uint64_t undone = 0;
         for (size_t i = 0; i < done; ++i) {
             const uint64_t had = arrays_[i]->backed();
-            arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], backed_, arrays_[i]->capacity()), &shared.reservoir);
+            const uint64_t keep = std::max(want_bytes(cell_[i], fixed_[i], backed_, arrays_[i]->capacity()), prev_backed[i]);
+            arrays_[i]->trim(keep, &shared.reservoir, /*sync=*/false);
             if (!arrays_[i]->host_vmm()) undone += had - arrays_[i]->backed();
         }
         shared.pool.give(undone);
