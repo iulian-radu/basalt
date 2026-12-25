@@ -40,7 +40,7 @@ constexpr int kConsumerWarps = 8;         // 4 token quarters x 2 row halves
 constexpr int kProducerThreads = 128;     // one warpgroup, so setmaxnreg can move registers to the consumers
 constexpr int kThreads = kConsumerWarps * 32 + kProducerThreads;
 constexpr int kWarpTokens = kBT / 4, kWarpRows = kBR / 2;
-constexpr int kMmaTokens = kWarpTokens / 16, kMmaRows = kWarpRows / 8;
+[[maybe_unused]] constexpr int kMmaTokens = kWarpTokens / 16, kMmaRows = kWarpRows / 8;
 constexpr int kK64 = 2;                   // 64-value MMA steps per stage (stage K = 128)
 constexpr int kScaleSlots = (kStages + 2) / 2;   // an activation scale tile (256 values) serves two stages
 constexpr int kScaleTileBytes = kBT * 16;        // 256 tokens x 16 groups
@@ -56,6 +56,7 @@ void ck(cudaError_t e, const char* what) {
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(n) : "memory");
 }
@@ -96,12 +97,32 @@ __device__ __forceinline__ void stores_read() {
     asm volatile("cp.async.bulk.commit_group;" ::: "memory");
     asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
 }
+#endif
 
 // 16 bytes to shared memory, the first `n` of them from src and zeros after
 __device__ __forceinline__ void cp16z(void* dst, const void* src, int n) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem_addr(dst)), "l"(src), "r"(n) : "memory");
 }
 
+// Two FP32 values rounded to E2M1 (nearest, ties to even, saturating): lo in low nibble, hi in high nibble.
+__device__ __forceinline__ uint32_t cvt_e2m1x2_rn_sat(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    unsigned short c;
+    asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
+        : "=h"(c) : "f"(lo), "f"(hi));   // the first source is the high nibble
+    return (uint32_t) (c & 0xffu);
+#else
+    auto e2m1 = [](float x) -> uint32_t {
+        const float a = fabsf(x);
+        const uint32_t c = a <= 0.25f ? 0u : a < 0.75f ? 1u : a <= 1.25f ? 2u : a < 1.75f ? 3u
+                         : a <= 2.5f  ? 4u : a < 3.5f  ? 5u : a <= 5.0f  ? 6u : 7u;
+        return c | (signbit(x) ? 8u : 0u);
+    };
+    return e2m1(lo) | (e2m1(hi) << 4);
+#endif
+}
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
@@ -117,6 +138,7 @@ __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
                    "r"(sfb), "h"(kId), "h"(kId));
 }
+#endif
 
 // A tensor map as a kernel argument: the descriptor type is aligned more strictly than the hardware needs on newer
 // toolkits and a by-value argument with that alignment is not representable on every host compiler, so the argument
@@ -162,8 +184,8 @@ constexpr int kSmem = (int) sizeof(Shared);
 static_assert(kSmem <= 99 * 1024, "one block's shared memory");
 // A block's BF16 output tile takes the code stages' memory once the K loop is over: slabs of kSlabRows rows (128 bytes
 // a token).
-constexpr int kSlabRows = 64, kSlabBytes = kBT * kSlabRows * 2;
-constexpr int kFetchStages = 12;   // stages before the K loop's end an Add asks for its residual lines
+[[maybe_unused]] constexpr int kSlabRows = 64, kSlabBytes = kBT * kSlabRows * 2;
+[[maybe_unused]] constexpr int kFetchStages = 12;   // stages before the K loop's end an Add asks for its residual lines
 static_assert(offsetof(Shared, a_codes) == 0 && offsetof(Shared, b_codes) == sizeof(Shared::a_codes), "the code stages are one run");
 static_assert(kBT * kBR * 2 <= (int) (sizeof(Shared::a_codes) + sizeof(Shared::b_codes)), "the output tile fits the code stages");
 static_assert(kWarpRows == kSlabRows && kMmaRows == 8, "a warp's rows are one slab, its fragments the slab's 16-byte pieces");
@@ -179,6 +201,10 @@ template <int N, class F> __device__ __forceinline__ void with_live(int live, F&
 // is FP32 (dst), stored from the accumulators as the plain product's is.
 template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
 __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    (void) p;
+    return;
+#else
     constexpr int branches = SWIGLU ? 2 : 1;
     constexpr int loaded_rows = kBR / branches;
     extern __shared__ __align__(128) unsigned char shared_bytes[];
@@ -537,7 +563,305 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 }
             }
     }
+#endif
 }
+
+// ------------------------------------------------------------------------------------------------- Ada (sm_89) fallback
+// Double-buffered cp.async + exact software E2M1/E4M3 -> BF16 unpack + m16n8k16 BF16 MMA (FP32 accumulation).
+// Compiled only for __CUDA_ARCH__ < 1000 (empty stub on sm_120 so Blackwell codegen and stack usage are untouched).
+
+#if defined(BASALT_PEER_ADA)
+constexpr int kAdaBT = 128;         // tokens per block (4 warps in M, 2 x m16 tiles per warp)
+constexpr int kAdaBR = 64;          // output rows per block (2 warps in N, 4 x n8 tiles per warp per branch)
+[[maybe_unused]] constexpr int kAdaBK = 64;          // K values per stage (32 code bytes, 4 scale bytes per row)
+constexpr int kAdaCodeStride = 48;  // 16-byte aligned, 12 banks -> zero bank conflicts across g = 0..7
+constexpr int kAdaThreads = 256;    // 8 warps
+
+struct AdaParams {
+    const uint8_t* a_codes;
+    const uint8_t* a_scales;
+    const uint8_t* b_codes[2];
+    const uint8_t* b_scales[2];
+    const float* gs;
+    const float* ws[2];
+    float* dst;
+    __nv_bfloat16* hdst;
+    int64_t ld;
+    int tokens, rows, K, tok_tiles;
+    float* amax;
+    uint8_t* q_codes;
+    uint8_t* q_scales;
+    float* q_gs;
+    const float* q_g;
+    int q_cols;
+};
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
+__device__ __forceinline__ float ada_e4m3_to_f32(uint8_t sb) {
+    return __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) sb, __NV_E4M3)));
+}
+__device__ __forceinline__ float ada_e2m1_to_f32(uint32_t q) {
+    const uint32_t mag = q & 7u;
+    const uint32_t bits = (mag >= 2u ? (0x3F000000u + (mag << 22)) : (mag ? 0x3F000000u : 0u)) | ((q & 8u) << 28);
+    return __uint_as_float(bits);
+}
+__device__ __forceinline__ unsigned ada_e2m1x2_bf16x2_scaled(uint8_t byte_q, float sf) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(ada_e2m1_to_f32(byte_q & 15u) * sf, ada_e2m1_to_f32(byte_q >> 4) * sf);
+    return *reinterpret_cast<const unsigned*>(&v);
+}
+__device__ __forceinline__ void ada_mma_bf16(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                             unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
+
+template <int Branches>
+struct alignas(16) AdaShared {
+    alignas(16) uint8_t a_codes[2][kAdaBT][kAdaCodeStride];
+    alignas(16) uint8_t b_codes[2][Branches * kAdaBR][kAdaCodeStride];
+    uint32_t a_scales[2][kAdaBT];
+    uint32_t b_scales[2][Branches * kAdaBR];
+};
+
+template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
+__global__ __launch_bounds__(kAdaThreads) void ada_kernel(const AdaParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    (void) p;
+    return;
+#else
+    constexpr int branches = SWIGLU ? 2 : 1;
+    constexpr int kMmaM = 2;
+    constexpr int kMmaN = SWIGLU ? 8 : 4;
+    __shared__ AdaShared<branches> sh;
+
+    const int tok_tile = (int) blockIdx.x % p.tok_tiles;
+    const int row_begin = ((int) blockIdx.x / p.tok_tiles) * kAdaBR;
+    const int token_begin = tok_tile * kAdaBT;
+    const int tid = (int) threadIdx.x;
+
+    // Padded token tiles past p.tokens only appear for swiglu_quantize_static to zero the trailing 256-token scale tile.
+    if (token_begin >= p.tokens) {
+        if constexpr (SWIGLU && F32) {
+            if (p.q_codes) {
+                for (int i = tid; i < kAdaBT * 4; i += kAdaThreads) {
+                    const int t = token_begin + (i >> 2);
+                    const int b = (row_begin >> 4) + (i & 3);
+                    p.q_scales[((int64_t) (t / kBT) * (p.q_cols / 256) + b / 16) * kScaleTileBytes + (t % kBT) * 16 + (b & 15)] = 0;
+                }
+            }
+        }
+        return;
+    }
+
+    const int warp = tid >> 5, lane = tid & 31;
+    const int warp_m = warp >> 1, warp_n = warp & 1;
+    const int g = lane >> 2, c = lane & 3;
+    const int kstages = p.K / kAdaBK;
+    const int k_half = p.K >> 1;
+
+    const auto load_stage = [&](int buf, int ks) {
+        const int ar = tid >> 1, aq = tid & 1;
+        const int at = token_begin + ar;
+        if (at < p.tokens) cp16z(&sh.a_codes[buf][ar][aq * 16], p.a_codes + (int64_t) at * k_half + ks * 32 + aq * 16, 16);
+        else cp16z(&sh.a_codes[buf][ar][aq * 16], p.a_codes, 0);
+
+        if constexpr (SWIGLU) {
+            const int br = (tid & 127) >> 1, bq = tid & 1, bb = tid >> 7;
+            cp16z(&sh.b_codes[buf][bb * kAdaBR + br][bq * 16],
+                  p.b_codes[bb] + (int64_t) (row_begin + br) * k_half + ks * 32 + bq * 16, 16);
+        } else {
+            if (tid < 128) {
+                const int br = tid >> 1, bq = tid & 1;
+                cp16z(&sh.b_codes[buf][br][bq * 16],
+                      p.b_codes[0] + (int64_t) (row_begin + br) * k_half + ks * 32 + bq * 16, 16);
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+
+        if (tid < kAdaBT) {
+            const int t = token_begin + tid;
+            if (t < p.tokens) {
+                const int k_tile = ks >> 2, g4 = (ks & 3) * 4;
+                const int64_t off = ((int64_t) (t / kBT) * (p.K / 256) + k_tile) * kScaleTileBytes + (t % kBT) * 16 + g4;
+                sh.a_scales[buf][tid] = *reinterpret_cast<const uint32_t*>(p.a_scales + off);
+            } else {
+                sh.a_scales[buf][tid] = 0u;
+            }
+        }
+        if (tid < branches * kAdaBR) {
+            const int bb = SWIGLU ? (tid >> 6) : 0;
+            const int br = tid & (kAdaBR - 1);
+            const int row = row_begin + br;
+            const int64_t off = ((int64_t) (row >> 7) * (p.K >> 6) + ks) * 512 + (row & 31) * 16 + ((row & 127) >> 5) * 4;
+            sh.b_scales[buf][bb * kAdaBR + br] = *reinterpret_cast<const uint32_t*>(p.b_scales[bb] + off);
+        }
+    };
+
+    float acc[kMmaM][kMmaN][4] = {};
+    load_stage(0, 0);
+#pragma unroll 1
+    for (int ks = 0; ks < kstages; ++ks) {
+        const int cur = ks & 1;
+        if (ks + 1 < kstages) {
+            load_stage(cur ^ 1, ks + 1);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int k16 = 0; k16 < 4; ++k16) {
+            unsigned af[kMmaM][4];
+#pragma unroll
+            for (int mm = 0; mm < kMmaM; ++mm) {
+                const int r0 = warp_m * 32 + mm * 16 + g;
+                const int r1 = r0 + 8;
+                const float sa0 = ada_e4m3_to_f32((uint8_t) ((sh.a_scales[cur][r0] >> (8 * k16)) & 0xffu));
+                const float sa1 = ada_e4m3_to_f32((uint8_t) ((sh.a_scales[cur][r1] >> (8 * k16)) & 0xffu));
+                af[mm][0] = ada_e2m1x2_bf16x2_scaled(sh.a_codes[cur][r0][8 * k16 + c], sa0);
+                af[mm][1] = ada_e2m1x2_bf16x2_scaled(sh.a_codes[cur][r1][8 * k16 + c], sa1);
+                af[mm][2] = ada_e2m1x2_bf16x2_scaled(sh.a_codes[cur][r0][8 * k16 + c + 4], sa0);
+                af[mm][3] = ada_e2m1x2_bf16x2_scaled(sh.a_codes[cur][r1][8 * k16 + c + 4], sa1);
+            }
+#pragma unroll
+            for (int mn = 0; mn < kMmaN; ++mn) {
+                const int br = SWIGLU ? (mn >> 2) : 0;
+                const int frag = mn & 3;
+                const int rb = br * kAdaBR + warp_n * 32 + frag * 8 + g;
+                const float sb = ada_e4m3_to_f32((uint8_t) ((sh.b_scales[cur][rb] >> (8 * k16)) & 0xffu));
+                const unsigned b0 = ada_e2m1x2_bf16x2_scaled(sh.b_codes[cur][rb][8 * k16 + c], sb);
+                const unsigned b1 = ada_e2m1x2_bf16x2_scaled(sh.b_codes[cur][rb][8 * k16 + c + 4], sb);
+#pragma unroll
+                for (int mm = 0; mm < kMmaM; ++mm)
+                    ada_mma_bf16(acc[mm][mn], af[mm][0], af[mm][1], af[mm][2], af[mm][3], b0, b1);
+            }
+        }
+        if (ks + 1 < kstages) __syncthreads();
+    }
+
+    const float s0 = *p.ws[0];
+    const float s1 = SWIGLU ? *p.ws[1] : 0.0f;
+    const int o0 = row_begin + warp_n * 32 + 2 * c;
+#pragma unroll
+    for (int mm = 0; mm < kMmaM; ++mm) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int t = token_begin + warp_m * 32 + mm * 16 + g + 8 * h;
+            const bool live = t < p.tokens;
+            const float gt = live ? p.gs[t] : 0.0f;
+            const float alpha = __fmul_rn(gt, s0);
+
+            if constexpr (SWIGLU && !F32) {
+                const float au = __fmul_rn(gt, s1);
+                float m = 0.0f;
+                if (live) {
+                    __nv_bfloat16* out = p.hdst + (int64_t) t * p.ld + o0;
+#pragma unroll
+                    for (int f = 0; f < 4; ++f) {
+                        const float g0 = __fmul_rn(acc[mm][f][2 * h], alpha);
+                        const float u0 = __fmul_rn(acc[mm][f + 4][2 * h], au);
+                        const float g1 = __fmul_rn(acc[mm][f][2 * h + 1], alpha);
+                        const float u1 = __fmul_rn(acc[mm][f + 4][2 * h + 1], au);
+                        const __nv_bfloat162 hv = __floats2bfloat162_rn(__fmul_rn(kernels::silu_quotient(g0), u0),
+                                                                        __fmul_rn(kernels::silu_quotient(g1), u1));
+                        m = fmaxf(m, fmaxf(fabsf(__low2float(hv)), fabsf(__high2float(hv))));
+                        *reinterpret_cast<__nv_bfloat162*>(out + 8 * f) = hv;
+                    }
+                }
+                if (p.amax) {
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+                    if (live && c == 0) atomicMax(reinterpret_cast<int*>(p.amax + t), __float_as_int(m));
+                }
+            } else if constexpr (SWIGLU && F32) {
+                const float au = __fmul_rn(gt, s1);
+                float v[4][2];
+#pragma unroll
+                for (int f = 0; f < 4; ++f) {
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const float gg = __fmul_rn(acc[mm][f][2 * h + e], alpha);
+                        const float uu = __fmul_rn(acc[mm][f + 4][2 * h + e], au);
+                        v[f][e] = live ? __fmul_rn(kernels::silu_quotient(gg), uu) : 0.0f;
+                    }
+                }
+                if (!p.q_codes) {
+                    if (live) {
+                        float* out = p.dst + (int64_t) t * p.ld + o0;
+#pragma unroll
+                        for (int f = 0; f < 4; ++f) *reinterpret_cast<float2*>(out + 8 * f) = make_float2(v[f][0], v[f][1]);
+                    }
+                    continue;
+                }
+                const float qg = *p.q_g;
+                const float raw_inv_g = qg > 0.0f ? 1.0f / qg : 0.0f;
+                const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
+#pragma unroll
+                for (int grp = 0; grp < 2; ++grp) {
+                    float m = 0.0f;
+#pragma unroll
+                    for (int f = 2 * grp; f < 2 * grp + 2; ++f) m = fmaxf(m, fmaxf(fabsf(v[f][0]), fabsf(v[f][1])));
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+                    const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+                    const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+                    const float sd_g = sd * qg;
+                    const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
+                    const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
+                    uint32_t w[2];
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) {
+                        const int f = 2 * grp + k;
+                        w[k] = cvt_e2m1x2_rn_sat(v[f][0] * inv, v[f][1] * inv) << (8 * c);
+                        w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 1);
+                        w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 2);
+                    }
+                    const int b = (row_begin + warp_n * 32) / 16 + grp;
+                    if (c == grp) {
+                        if (live) *reinterpret_cast<uint2*>(p.q_codes + (int64_t) t * (p.q_cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
+                        p.q_scales[((int64_t) (t / kBT) * (p.q_cols / 256) + b / 16) * kScaleTileBytes + (t % kBT) * 16 + (b & 15)] =
+                            (uint8_t) sb;
+                    }
+                }
+                if (live && row_begin == 0 && warp_n == 0 && c == 0) p.q_gs[t] = qg;
+            } else if constexpr (BF) {
+                if (!live) continue;
+                __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(p.dst) + (int64_t) t * p.ld + o0;
+                float2 res[4];
+                if constexpr (ADD) {
+#pragma unroll
+                    for (int f = 0; f < 4; ++f)
+                        res[f] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(out + 8 * f));
+                }
+#pragma unroll
+                for (int f = 0; f < 4; ++f) {
+                    float2 v = make_float2(__fmul_rn(acc[mm][f][2 * h], alpha), __fmul_rn(acc[mm][f][2 * h + 1], alpha));
+                    if constexpr (ADD) v = make_float2(__fadd_rn(res[f].x, v.x), __fadd_rn(res[f].y, v.y));
+                    *reinterpret_cast<__nv_bfloat162*>(out + 8 * f) = __floats2bfloat162_rn(v.x, v.y);
+                }
+            } else {
+                if (!live) continue;
+                float* out = p.dst + (int64_t) t * p.ld + o0;
+                float2 res[4];
+                if constexpr (ADD) {
+#pragma unroll
+                    for (int f = 0; f < 4; ++f) res[f] = __ldcg(reinterpret_cast<const float2*>(out + 8 * f));
+                }
+#pragma unroll
+                for (int f = 0; f < 4; ++f) {
+                    float2 v = make_float2(__fmul_rn(acc[mm][f][2 * h], alpha), __fmul_rn(acc[mm][f][2 * h + 1], alpha));
+                    if constexpr (ADD) v = make_float2(__fadd_rn(res[f].x, v.x), __fadd_rn(res[f].y, v.y));
+                    *reinterpret_cast<float2*>(out + 8 * f) = v;
+                }
+            }
+        }
+    }
+#endif
+}
+#endif
 
 // A supplied row maximum makes all 16-value groups independent. The other paths
 // compute row reductions in one warp.
@@ -650,10 +974,7 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
         uint32_t w[2] = {0, 0};
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            unsigned short c;
-            asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-                : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));   // the first source is the high nibble
-            w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
+            w[j >> 2] |= cvt_e2m1x2_rn_sat(v[2 * j] * inv, v[2 * j + 1] * inv) << (8 * (j & 3));
         }
         *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
         srow[(tile_base + b / 16) * kScaleTileBytes + (b & 15)] = (uint8_t) sb;
@@ -719,6 +1040,54 @@ RereadShape reread_shape(int64_t rows, int64_t cols) {
     return {(unsigned) (padded(rows) / 8), 256, 0};
 }
 
+#if defined(BASALT_PEER_ADA)
+int device_cc_major(int dev) {
+    static std::atomic<int> cc[64];
+    int v = cc[dev].load(std::memory_order_relaxed);
+    if (v > 0) return v;
+    cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, dev);
+    cc[dev].store(v, std::memory_order_relaxed);
+    return v;
+}
+
+template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
+void launch_ada(const Params& p, const void* w0, const void* w1, int64_t rows, int64_t K,
+                const void* act, int64_t tokens, cudaStream_t s) {
+    const uint8_t* a = (const uint8_t*) act;
+    AdaParams ap{};
+    ap.a_codes = a;
+    ap.a_scales = a + tokens * (K / 2);
+    const uint8_t* wb0 = (const uint8_t*) w0;
+    ap.b_codes[0] = wb0;
+    ap.b_scales[0] = wb0 + rows * (K / 2);
+    if constexpr (SWIGLU) {
+        const uint8_t* wb1 = (const uint8_t*) w1;
+        ap.b_codes[1] = wb1;
+        ap.b_scales[1] = wb1 + rows * (K / 2);
+    }
+    ap.gs = p.gs;
+    ap.ws[0] = p.ws[0];
+    ap.ws[1] = p.ws[1];
+    ap.dst = p.dst;
+    ap.hdst = p.hdst;
+    ap.ld = p.ld;
+    ap.tokens = (int) tokens;
+    ap.rows = (int) rows;
+    ap.K = (int) K;
+    const bool pad_q = SWIGLU && F32 && p.q_codes != nullptr;
+    ap.tok_tiles = (int) (pad_q ? (padded(tokens) / kAdaBT) : ((tokens + kAdaBT - 1) / kAdaBT));
+    ap.amax = p.amax;
+    ap.q_codes = p.q_codes;
+    ap.q_scales = p.q_scales;
+    ap.q_gs = p.q_gs;
+    ap.q_g = p.q_g;
+    ap.q_cols = p.q_cols;
+    const int64_t row_tiles = rows / kAdaBR;
+    ada_kernel<SWIGLU, ADD, BF, F32><<<(unsigned) (row_tiles * ap.tok_tiles), kAdaThreads, 0, s>>>(ap);
+    ck(cudaGetLastError(), "product");
+}
+#endif
+
 template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
                                              const void* act, int64_t tokens, cudaStream_t s) {
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
@@ -726,6 +1095,12 @@ template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false> void launch(
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");
     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
+#if defined(BASALT_PEER_ADA)
+    if (device_cc_major(dev) < 12) {
+        launch_ada<SWIGLU, ADD, BF, F32>(p, w0, w1, rows, K, act, tokens, s);
+        return;
+    }
+#endif
     if (!configured[dev].load(std::memory_order_acquire)) {
         ck(cudaFuncSetAttribute(kernel<SWIGLU, ADD, BF, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem), "smem");
         configured[dev].store(true, std::memory_order_release);

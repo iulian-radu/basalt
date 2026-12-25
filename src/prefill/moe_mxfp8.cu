@@ -75,6 +75,7 @@ __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((r
 template <int KS, bool BF4 = false>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
     if constexpr (BF4) {
@@ -91,6 +92,18 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
+    __trap();
+#else
+    (void) c;
+    (void) a;
+    (void) b0;
+    (void) b1;
+    (void) sfa;
+    (void) sfb;
+    __trap();
+#endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -501,7 +514,73 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     }
                 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && __CUDA_ARCH__ < 1000
+                // Hoist warp scale shuffles once per 128-K stage (all 4 KS steps) and hoist E4M3->FP16
+                // conversions outside the mt x r outer product so each fragment converts once instead of 4x.
+                [[maybe_unused]] uint32_t sfa_lo[LiveMT], sfa_hi[LiveMT];
+                [[maybe_unused]] uint32_t sfb_c0[4], sfb_c1[4];
+                if constexpr (!W4) {
+#pragma unroll
+                    for (int mt = 0; mt < LiveMT; ++mt) {
+                        const uint32_t other = __shfl_xor_sync(0xffffffffu, sfa[mt], 1);
+                        sfa_lo[mt] = (lane & 1) ? other : sfa[mt];
+                        sfa_hi[mt] = (lane & 1) ? sfa[mt] : other;
+                    }
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        sfb_c0[r] = __shfl_sync(0xffffffffu, sfb[r], tig * 8);
+                        sfb_c1[r] = __shfl_sync(0xffffffffu, sfb[r], tig * 8 + 4);
+                    }
+                }
+#endif
+
                 auto step = [&]<int KS>() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && __CUDA_ARCH__ < 1000
+                    if constexpr (W4) {
+                        __trap();
+                    } else {
+                        constexpr int kShift = 8 * KS;
+                        auto scale_fma = [](float t, uint32_t ea, uint32_t eb, float acc) -> float {
+                            if (ea == 255u || eb == 255u) return fmaf(t, __int_as_float(0x7fc00000), acc);
+                            const int e = (int) ea + (int) eb - 127;
+                            if ((unsigned) (e - 1) < 254u) return fmaf(t, __uint_as_float((uint32_t) e << 23), acc);
+                            return acc + ldexpf(t, e - 127);
+                        };
+                        unsigned b0[4], b1[4];
+                        uint32_t eb0[4], eb1[4];
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            const uint8_t* q = bp[r] + KS * 32;
+                            b0[r] = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
+                            b1[r] = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
+                            eb0[r] = (sfb_c0[r] >> kShift) & 0xFFu;
+                            eb1[r] = (sfb_c1[r] >> kShift) & 0xFFu;
+                        }
+#pragma unroll
+                        for (int mt = 0; mt < LiveMT; ++mt) {
+                            unsigned af0, af1, af2, af3;
+                            ldsm4(af0, af1, af2, af3,
+                                  smem_addr(as + swa(warp_m * Tile + mt * 16 + a_row, KS * 32 + a_col)));
+                            const uint32_t ea0 = (sfa_lo[mt] >> kShift) & 0xFFu;
+                            const uint32_t ea1 = (sfa_hi[mt] >> kShift) & 0xFFu;
+                            float t[4][4] = {};
+#pragma unroll
+                            for (int r = 0; r < 4; ++r) {
+                                asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                             : "+f"(t[r][0]), "+f"(t[r][1]), "+f"(t[r][2]), "+f"(t[r][3])
+                                             : "r"(af0), "r"(af1), "r"(af2), "r"(af3), "r"(b0[r]), "r"(b1[r]));
+                            }
+#pragma unroll
+                            for (int r = 0; r < 4; ++r) {
+                                acc[mt][r][0] = scale_fma(t[r][0], ea0, eb0[r], acc[mt][r][0]);
+                                acc[mt][r][1] = scale_fma(t[r][1], ea0, eb1[r], acc[mt][r][1]);
+                                acc[mt][r][2] = scale_fma(t[r][2], ea1, eb0[r], acc[mt][r][2]);
+                                acc[mt][r][3] = scale_fma(t[r][3], ea1, eb1[r], acc[mt][r][3]);
+                            }
+                        }
+                    }
+#else
                     unsigned af[LiveMT][4];
 #pragma unroll
                     for (int mt = 0; mt < LiveMT; ++mt)
@@ -537,6 +616,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                         for (int mt = 0; mt < LiveMT; ++mt)
                             mma_mxfp8<KS, W4>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
                     }
+#endif
                 };
                 step.template operator()<0>();
                 step.template operator()<1>();
@@ -894,6 +974,13 @@ void run(const Product& p, void* stream) {
         std::exit(1);
     }
     if (p.w_mxfp4) {
+        int cc_major = 0;
+        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev);
+        if (cc_major < 10) {
+            basalt::log::error("basalt", "prefill mxfp8: MXFP4 weights require sm_100+ (current device cc_major=%d)",
+                               cc_major);
+            std::exit(1);
+        }
         if (p.swiglu) {
             basalt::log::error("basalt", "prefill mxfp8: MXFP4 weights take the plain product");
             std::exit(1);

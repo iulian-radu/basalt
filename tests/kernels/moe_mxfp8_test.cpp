@@ -710,10 +710,78 @@ int main(int argc, char** argv) {
         }
     }
     ck(cudaGetLastError(), "final");
-    std::printf("moe_mxfp8 parity: max_h_rel=%.3e (fp16), max_down_rel=%.3e (fp32), non_finite=%d\n", max_h_err, max_d_err, non_finite);
-    if (non_finite > 0 || !std::isfinite(max_h_err) || !std::isfinite(max_d_err) || max_h_err > 2e-3 || max_d_err > 2e-5) {
+    int dev = 0, cc_major = 0, cc_minor = 0;
+    ck(cudaGetDevice(&dev), "get device");
+    ck(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev), "get cc");
+    ck(cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev), "get cc minor");
+    // Ada (sm_89) native FP8 MMA uses 14-bit internal accumulation; Blackwell (sm_120) uses full FP32 accumulation.
+    const double h_tol = cc_major >= 10 ? 2e-3 : 2e-2;
+    const double d_tol = cc_major >= 10 ? 2e-5 : 2e-2;
+    std::printf("moe_mxfp8 parity (sm_%d%d): max_h_rel=%.3e (fp16), max_down_rel=%.3e (fp32), non_finite=%d\n",
+                cc_major, cc_minor, max_h_err, max_d_err, non_finite);
+    if (non_finite > 0 || !std::isfinite(max_h_err) || !std::isfinite(max_d_err) || max_h_err > h_tol || max_d_err > d_tol) {
         std::printf("FAIL parity!\n");
         return 1;
+    }
+    // Extreme UE8M0 scale product test: ea=eb=191 (2^64 * 2^64 = 2^128 would overflow float sa*sb) with both
+    // a finite scaled dot product (2^-18 * 2^128 = 2^110) and a zero dot product (must stay 0, not NaN).
+    {
+        const int R = 128, C = 128, P = 16;
+        const size_t w_bytes = (size_t) R * (C / 128) * sizeof(block_mxfp8);
+        const size_t a_bytes = mx::act_bytes(P, C);
+        std::vector<uint8_t> hw(w_bytes, 0), ha(a_bytes, 0);
+        auto* wb = reinterpret_cast<block_mxfp8*>(hw.data());
+        for (int r = 0; r < R; ++r) {
+            block_mxfp8& b = wb[r];
+            b.d[0] = 191;
+            b.d[1] = b.d[2] = b.d[3] = 127;
+            if (r == 0) {
+                // A=[256, 0, 2^-9, 0..], B=[0, 256, 2^-9, 0..] -> dot = 2^-18, scaled = 2^110
+                b.qs[1] = 0x78;   // 256.0 in E4M3
+                b.qs[2] = 0x01;   // 2^-9 in E4M3
+            } else {
+                // A and B disjoint -> dot = 0, scaled = 0 (no 0 * inf = NaN)
+                b.qs[1] = 0x78;
+            }
+        }
+        const size_t soff = a_bytes - (size_t) P * (size_t) (C / 32);
+        for (int p = 0; p < P; ++p) {
+            ha[(size_t) p * C + 0] = 0x78;   // 256.0
+            ha[(size_t) p * C + 2] = 0x01;   // 2^-9
+            ha[soff + (size_t) p * (C / 32) + 0] = 191;
+            for (int kb = 1; kb < C / 32; ++kb) ha[soff + (size_t) p * (C / 32) + kb] = 127;
+        }
+        std::vector<int32_t> hb = {0, P}, hdst(P);
+        for (int i = 0; i < P; ++i) hdst[i] = i;
+        uint8_t* dw; void* da; float* dout; int32_t *db, *ddst, *dblk;
+        ck(cudaMalloc(&dw, w_bytes), "malloc"); ck(cudaMemcpy(dw, hw.data(), w_bytes, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&da, a_bytes), "malloc"); ck(cudaMemcpy(da, ha.data(), a_bytes, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&dout, (size_t) P * R * 4), "malloc");
+        ck(cudaMalloc(&db, 8), "malloc"); ck(cudaMemcpy(db, hb.data(), 8, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&ddst, P * 4), "malloc"); ck(cudaMemcpy(ddst, hdst.data(), P * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&dblk, 8), "malloc");
+        mx::plan_blocks(db, 1, dblk, nullptr);
+        mx::Product pr{};
+        pr.base = dw; pr.stride = w_bytes; pr.w_rows = R; pr.w_cols = C; pr.n = 1; pr.act = da; pr.act_rows = P;
+        pr.bounds = db; pr.blk_off = dblk; pr.blocks = mx::max_blocks(P, 1); pr.dst_ids = ddst; pr.dst = dout; pr.ld_dst = R;
+        mx::run(pr, nullptr);
+        std::vector<float> hout((size_t) P * R);
+        ck(cudaMemcpy(hout.data(), dout, hout.size() * 4, cudaMemcpyDeviceToHost), "cp");
+        const float want = std::ldexp(1.0f, 110);
+        for (int p = 0; p < P; ++p) {
+            const float v0 = hout[(size_t) p * R + 0];
+            const float v1 = hout[(size_t) p * R + 1];
+            if (!std::isfinite(v0) || std::abs(v0 - want) / want > 1e-4f || !std::isfinite(v1) || v1 != 0.0f) {
+                std::printf("FAIL extreme UE8M0 scale test at p=%d: v0=%.6e (want %.6e), v1=%.6e (want 0)\n", p, v0, want, v1);
+                return 1;
+            }
+        }
+        cudaFree(dw); cudaFree(da); cudaFree(dout); cudaFree(db); cudaFree(ddst); cudaFree(dblk);
+        std::printf("extreme UE8M0 scale test: OK\n");
+    }
+    if (cc_major < 10) {
+        std::printf("skip: MXFP4 sections require sm_100+ (current device is sm_%d)\n", cc_major * 10);
+        return 0;
     }
     // Five slices per row cycle the row starts through all four offsets inside a 16-byte segment.
     if (mxfp4_section(512) != 0 || mxfp4_section(640) != 0 || !resident_down()) {
