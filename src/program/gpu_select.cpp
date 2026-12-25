@@ -363,7 +363,9 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         c.shares = std::move(shares.fractions);
     }
     // the cards after the main one: a peer takes this build's capability, or an older architecture the build was
-    // told to cover (sm_89 with -DPEER_ADA=ON, sm_86 and sm_80 with -DPEER_AMPERE=ON); split and tensor this capability only
+    // told to cover (sm_89 with -DPEER_ADA=ON, sm_86 and sm_80 with -DPEER_AMPERE=ON); split also takes sm_89 in a
+    // -DPEER_ADA=ON build (check_gpu_modes checks whether the model compiles its split kernels for sm_89); tensor takes
+    // this capability only
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
@@ -376,6 +378,16 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
                 return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
                               (!flag.empty() ? "; peer takes " + arch_name(g) + " in a " + flag + " build"
                                              : "; peer runs on " + core::cuda_cc_name() + " cards"));
+        } else if (mode == GpuMode::Split) {
+            const bool split_ada_ok =
+#if defined(BASALT_PEER_ADA)
+                g.cc_major == 8 && g.cc_minor == 9;
+#else
+                false;
+#endif
+            if (!gpu_main_supported(g) && !split_ada_ok)
+                return refuse("gpu-mode split: " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
+                              (!flag.empty() ? " (peer takes " + arch_name(g) + " in a " + flag + " build)" : std::string()));
         } else if (!gpu_main_supported(g)) {
             return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
                           (!flag.empty() ? " (peer takes " + arch_name(g) + " in a " + flag + " build)" : std::string()));
@@ -410,6 +422,17 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
         if (k >= 0 && (size_t) k < visible.size() && visible[(size_t) k].cc_major != 0 &&
             !core::cuda_cc_is_ours(visible[(size_t) k].cc_major, visible[(size_t) k].cc_minor))
             return "gpu-mode peer: " + gpu_label(visible, k) + " is " + arch_name(visible[(size_t) k]) + "; " + model + " runs peer on " + core::cuda_cc_name() + " cards";
+    }
+    // an sm_89 secondary card in split (-DPEER_ADA=ON) runs only for models whose split kernels that build compiles for sm_89
+    for (size_t i = 1; c.mode == GpuMode::Split && i < c.cards.size(); ++i) {
+        const int k = c.cards[i];
+        if (k < 0 || (size_t) k >= visible.size() || visible[(size_t) k].cc_major == 0) continue;
+        const GpuCard& g = visible[(size_t) k];
+        if (core::cuda_cc_is_ours(g.cc_major, g.cc_minor)) continue;
+#if defined(BASALT_PEER_ADA)
+        if (m.split_ada && g.cc_major == 8 && g.cc_minor == 9) continue;
+#endif
+        return "gpu-mode split: " + gpu_label(visible, k) + " is " + arch_name(g) + "; " + model + " runs split on " + core::cuda_cc_name() + " cards";
     }
     return {};
 }

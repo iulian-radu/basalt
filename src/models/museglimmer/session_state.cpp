@@ -17,9 +17,24 @@ size_t Session::running_bytes() const {
 
 // A checkpoint is each card's rings as they lie, its layers side by side in a cell: over another cut the same number of bytes is
 // another order. One card's is a cut nowhere: a file without words may be a split's from before there were any.
+// Heterogeneous splits (e.g. Blackwell + Ada) may differ in prompt arithmetic (STQ FP16 fallback, Ada FP8 accum), so record
+// each card's compute capability whenever any split card is older than sm_120.
 bool Session::disk_identity_extra(std::string& out) const {
     out = "rings cut";
     for (int c = 1; c < m_.cut().cards(); ++c) out += " " + std::to_string(m_.cut().begin(c));
+    bool hetero = false;
+    std::string cc;
+    for (int c = 0; c < m_.cut().cards(); ++c) {
+        int maj = 0, min = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, m_.device_of(c)) != cudaSuccess ||
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, m_.device_of(c)) != cudaSuccess || maj <= 0) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (maj < 12) hetero = true;
+        cc += " " + std::to_string(maj) + "." + std::to_string(min);
+    }
+    if (hetero) out += " cc" + cc;
     return true;
 }
 

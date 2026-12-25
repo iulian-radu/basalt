@@ -95,6 +95,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
 struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
     bool peer_ada = false;          ///< its peers' kernels are among those -DPEER_ADA=ON / -DPEER_AMPERE=ON compile for an older card
+    bool split_ada = false;         ///< its split's kernels are among those -DPEER_ADA=ON compiles for sm_89 (Ada)
     bool split_main_first = false;  ///< its split fills the main card first (GpuCards::main_first)
 };
 

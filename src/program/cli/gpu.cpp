@@ -53,11 +53,30 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         gc.diag_cut = o.diag_gpu_cut;
         gc.diag_same = o.diag_gpu_same;
         gc.main_first = adapter != nullptr && adapter->gpu_modes().split_main_first;
+        bool probed_cc = false;
         for (size_t d = 0; d < choice.cards.size(); ++d) {
             const int i = choice.cards[d];
             basalt::model::GpuCards::Card c;
             c.device = (int) d;
             c.info = (size_t) i < visible.size() ? visible[(size_t) i] : bp::GpuCard{};
+            if (c.info.cc_major == 0) {
+                int maj = 0, min = 0;
+                const cudaError_t e1 = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, (int) d);
+                const cudaError_t e2 =
+                    e1 == cudaSuccess ? cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, (int) d) : e1;
+                if (e2 != cudaSuccess || maj <= 0) {
+                    (void) cudaGetLastError();
+                    choice.error = "gpu " + std::to_string(i) + " (CUDA device " + std::to_string(d) +
+                                   "): cannot determine compute capability" +
+                                   (e2 != cudaSuccess ? std::string(": ") + cudaGetErrorString(e2) : std::string());
+                    gc = {};
+                    chosen_cards.clear();
+                    return false;
+                }
+                c.info.cc_major = maj;
+                c.info.cc_minor = min;
+                probed_cc = true;
+            }
             c.index = i;
             c.label = bp::gpu_label(visible, i);
             if (read_free) {   // with what the start replaces counted free (--plan-reclaim-mib), up to the card's memory
@@ -66,6 +85,28 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
             }
             gc.cards.push_back(c);
             chosen_cards.push_back(c.info);
+        }
+        if (probed_cc) {
+            // Revalidate architecture and model mode gates against CUDA-probed capabilities when NVML was unavailable.
+            std::vector<bp::GpuCard> probed_vis = visible;
+            bp::GpuSpec explicit_spec;
+            explicit_spec.kind = bp::GpuSpec::Kind::List;
+            explicit_spec.text = spec.text;
+            for (const auto& c : gc.cards) {
+                const size_t idx = (size_t) std::max(c.index, 0);
+                if (idx >= probed_vis.size()) probed_vis.resize(idx + 1);
+                probed_vis[idx] = c.info;
+                explicit_spec.list.push_back((int) idx);
+            }
+            bp::GpuChoice recheck = bp::choose_gpus(explicit_spec, choice.mode, o.gpu_share, probed_vis, /*known=*/true);
+            if (recheck.error.empty() && adapter != nullptr)
+                recheck.error = bp::check_gpu_modes(recheck, o.model_name, adapter->gpu_modes(), probed_vis);
+            if (!recheck.error.empty()) {
+                choice.error = recheck.error;
+                gc = {};
+                chosen_cards.clear();
+                return false;
+            }
         }
         return true;
     };
