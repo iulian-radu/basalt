@@ -23,6 +23,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <type_traits>
@@ -97,23 +98,48 @@ template <int N> __device__ __forceinline__ void cp_async(void* smem, const void
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_wait(unsigned long long* b, unsigned parity) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(smem_u32(b)), "r"(parity) : "memory");
+#else
+    (void) b;
+    (void) parity;
+#endif
 }
 __device__ __forceinline__ void mbar_expect(unsigned long long* b, unsigned bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
+#else
+    (void) b;
+    (void) bytes;
+#endif
 }
 __device__ __forceinline__ void tma_2d(void* dst, const WMap* map, int c0, int c1, unsigned long long* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     // The activation rows feed every output tile. Give the streamed weight codes lower L2 priority.
     uint64_t policy;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
                  "[%0], [%1, {%2, %3}], [%4], %5;"
                  ::"r"(smem_u32(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_u32(b)), "l"(policy) : "memory");
+#else
+    (void) dst;
+    (void) map;
+    (void) c0;
+    (void) c1;
+    (void) b;
+#endif
 }
 __device__ __forceinline__ void bulk_copy(void* dst, const void* src, unsigned bytes, unsigned long long* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)) : "memory");
+#else
+    (void) dst;
+    (void) src;
+    (void) bytes;
+    (void) b;
+#endif
 }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
@@ -133,10 +159,35 @@ __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     return h;
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     unsigned d;
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
+#else
+    const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a));
+    const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
+    const __nv_bfloat162 r = __floats2bfloat162_rn(fa.x * fb.x, fa.y * fb.y);
+    return *reinterpret_cast<const unsigned*>(&r);
+#endif
 }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
+// Software E2M1 -> FP32 bit decode (exact for all 16 codes including -0.0), multiplied by an FP32 E4M3 scale and packed
+// to bf16x2: exact because E2M1 (2 sig bits) * E4M3 (4 sig bits) <= 6 sig bits < 8 sig bits of bf16, bitwise identical
+// to sm_120's e2m1x8_bf16x2_scaled.
+__device__ __forceinline__ float e2m1_to_f32(unsigned q) {
+    const unsigned mag = q & 7u;
+    const unsigned bits = (mag >= 2u ? (0x3F000000u + (mag << 22)) : (mag ? 0x3F000000u : 0u)) | ((q & 8u) << 28);
+    return __uint_as_float(bits);
+}
+__device__ __forceinline__ void e2m1x8_bf16x2_scaled_sw(unsigned w, float sf, unsigned (&h)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned b = (w >> (8 * i)) & 0xffu;
+        const __nv_bfloat162 v = __floats2bfloat162_rn(e2m1_to_f32(b & 15u) * sf, e2m1_to_f32(b >> 4) * sf);
+        h[i] = *reinterpret_cast<const unsigned*>(&v);
+    }
+}
+#endif
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     uint4 v;
     asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
@@ -164,6 +215,12 @@ __device__ __forceinline__ void ld_nc32(const void* p, uint4& lo, uint4& hi) {
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false>
 __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     wgemm_kernel(const __grid_constant__ std::conditional_t<TM, TmArgs, Args> p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    if constexpr (TM) {
+        (void) p;
+    } else
+#endif
+    {
     const Args& a = arg_of(p);
     const WMap* const wmap = maps_of(p);
     using C = Cfg<F, RS, NM, CH, ST>;
@@ -223,6 +280,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         const int64_t row0 = pos.row, kc = pos.k0 + i;
         uint8_t* st = smem + stage * kStage;
         if constexpr (TM) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
             if (threadIdx.x == 0) {
                 mbar_expect(&full[stage], kStage);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // the stage's earlier reads before the copies
@@ -236,6 +294,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     bulk_copy(sm + RS * C::CB, a.sp[mat] + ((row0 >> 7) * (a.K / 64) + kc * KB) * 512, KB * 512, &full[stage]);
                 }
             }
+#endif
         } else {
 #pragma unroll
             for (int m = 0; m < NM; ++m) {
@@ -287,12 +346,14 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         if constexpr (!TM) cp_commit();
     };
     if constexpr (TM) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         if (threadIdx.x == 0) {
 #pragma unroll
             for (int j = 0; j < kStages; ++j) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem_u32(&full[j])) : "memory");
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
         }
         __syncthreads();
+#endif
     }
 
 #pragma unroll
@@ -429,12 +490,21 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             s0 = ss[(r0l & 31) * C::kScalePiece + (r0l >> 5) * 4 + c];
                             s1 = ss[(r1l & 31) * C::kScalePiece + (r1l >> 5) * 4 + c];
                         }
-                        const unsigned sc0 = e4m3x2_bf16x2(s0 | (s0 << 8)), sc1 = e4m3x2_bf16x2(s1 | (s1 << 8));
                         unsigned h0[8], h1[8];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+                        const unsigned sc0 = e4m3x2_bf16x2(s0 | (s0 << 8)), sc1 = e4m3x2_bf16x2(s1 | (s1 << 8));
                         e2m1x8_bf16x2_scaled(w0.x, sc0, *reinterpret_cast<unsigned(*)[4]>(h0));
                         e2m1x8_bf16x2_scaled(w0.y, sc0, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
                         e2m1x8_bf16x2_scaled(w1.x, sc1, *reinterpret_cast<unsigned(*)[4]>(h1));
                         e2m1x8_bf16x2_scaled(w1.y, sc1, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
+#else
+                        const float sf0 = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) s0, __NV_E4M3)));
+                        const float sf1 = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) s1, __NV_E4M3)));
+                        e2m1x8_bf16x2_scaled_sw(w0.x, sf0, *reinterpret_cast<unsigned(*)[4]>(h0));
+                        e2m1x8_bf16x2_scaled_sw(w0.y, sf0, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
+                        e2m1x8_bf16x2_scaled_sw(w1.x, sf1, *reinterpret_cast<unsigned(*)[4]>(h1));
+                        e2m1x8_bf16x2_scaled_sw(w1.y, sf1, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
+#endif
 #pragma unroll
                         for (int s = 0; s < 4; ++s) {
                             a0[s] = h0[2 * s];
@@ -618,6 +688,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         }
     }
     cp_wait<0>();
+    }
 }
 
 /// A kernel instantiation as the host dispatch sees it.

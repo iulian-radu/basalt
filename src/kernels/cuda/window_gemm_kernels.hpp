@@ -17,6 +17,11 @@ const Kernel& nvfp4_swiglu();
 /// NVFP4 windows at every width: more rows a warp, the slices planned with nvfp4 / nvfp4_swiglu.
 const Kernel& nvfp4_wide(int nt);
 const Kernel& nvfp4_swiglu_wide(int nt, int64_t rows, int64_t K);
+#if defined(BASALT_PEER_ADA)
+/// Non-TMA (cp.async) NVFP4 windows at every width, for devices below compute capability 9.0 (Ada).
+const Kernel& nvfp4_cpasync(int nt);
+const Kernel& nvfp4_swiglu_cpasync(int nt);
+#endif
 
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false> Kernel make_kernel() {
     using C = Cfg<F, RS, NM, CH, ST>;

@@ -239,6 +239,23 @@ int sm_count() {
     return known[dev] = v > 0 ? v : 1;
 }
 
+#if defined(BASALT_PEER_ADA)
+// compute capability major version of the current device (lock-free cache per ordinal)
+int device_cc_major() {
+    static std::atomic<int> known[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64) {
+        const int v = known[dev].load(std::memory_order_acquire);
+        if (v > 0) return v;
+    }
+    int major = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (dev >= 0 && dev < 64 && major > 0) known[dev].store(major, std::memory_order_release);
+    return major;
+}
+#endif
+
 // blocks of k that fit on the planning device at once: its blocks per SM (the same on every card of the architecture,
 // read on the current one after raising the kernel's smem allowance there) times the planning device's SMs
 int resident(const Kernel& k) {
@@ -480,11 +497,20 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
     const int nt = T > 48 ? 8 : T > 32 ? 6 : (T + 7) / 8;   // 8-column tiles; a row's sums are the same in any
-    // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
+    // an NVFP4 window runs the wide TMA blocks on sm_90+, or the cp.async blocks on sm_89 when PEER_ADA is built
+#if defined(BASALT_PEER_ADA)
+    const bool wide = c.fmt == Format::Nvfp4 && device_cc_major() >= 9;
+    const Kernel& k = c.fmt != Format::Nvfp4 ? kernel_for(c, nt)
+                      : wide ? (c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt, c.m[0].rows, c.K)
+                                                          : detail::nvfp4_wide(nt))
+                             : (c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_cpasync(nt)
+                                                          : detail::nvfp4_cpasync(nt));
+#else
     const bool wide = c.fmt == Format::Nvfp4;
-    const Kernel& k = !wide ? kernel_for(c, nt)
-                      : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt, c.m[0].rows, c.K)
-                                                  : detail::nvfp4_wide(nt);
+    const Kernel& k = c.fmt != Format::Nvfp4 ? kernel_for(c, nt)
+                      : (c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt, c.m[0].rows, c.K)
+                                                   : detail::nvfp4_wide(nt));
+#endif
     const int64_t R = resident(k);   // (also its smem allowance)
     int tiles = p.tiles, grid = p.grid;
     if (wide) {
@@ -492,6 +518,8 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         if (c.epi == Epilogue::SwiGLU) tiles = (int) ((c.m[0].rows + k.rs - 1) / k.rs);
         else
             for (int i = 0; i < c.n; ++i) tiles += (int) ((c.m[i].rows + k.rs - 1) / k.rs);
+        grid = (int) std::min<int64_t>((int64_t) tiles * p.ks * groups, R);
+    } else if (c.fmt == Format::Nvfp4) {
         grid = (int) std::min<int64_t>((int64_t) tiles * p.ks * groups, R);
     }
     Args a{};

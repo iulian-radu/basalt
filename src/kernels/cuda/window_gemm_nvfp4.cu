@@ -53,4 +53,38 @@ const Kernel& nvfp4_swiglu_wide(int nt, int64_t rows, int64_t K) {
     return nt > 6 ? k8 : nt > 4 ? k6 : nt > 3 ? k4 : nt > 2 ? k3 : nt > 1 ? k2 : k1;
 }
 
+#if defined(BASALT_PEER_ADA)
+const Kernel& nvfp4_cpasync(int nt) {
+    static const Kernel k2 = make_kernel<F, 64, 1, CH, ST, 2, MW>(),
+                        k3 = make_kernel<F, 64, 1, CH, ST, 3, MW>(),
+                        k4 = make_kernel<F, 64, 1, CH, ST, 4, MW>(),
+                        k6 = make_kernel<F, 64, 1, CH, ST, 3, MW, 2>(),
+                        k8 = make_kernel<F, 64, 1, CH, ST, 4, MW, 2>();
+    return nt > 6 ? k8 : nt > 4 ? k6 : nt > 3 ? k4 : nt > 2 ? k3 : nt > 1 ? k2 : nvfp4();
+}
+
+const Kernel& nvfp4_swiglu_cpasync(int nt) {
+    static const Kernel k2 = make_kernel<F, 32, 2, CH, ST, 2, MW>(),
+                        k3 = make_kernel<F, 32, 2, CH, ST, 3, MW>(),
+                        k4 = make_kernel<F, 32, 2, CH, ST, 4, MW>(),
+                        k6 = make_kernel<F, 32, 2, CH, ST, 3, MW, 2>(),
+                        k8 = make_kernel<F, 32, 2, CH, ST, 4, MW, 2>();
+    return nt > 6 ? k8 : nt > 4 ? k6 : nt > 3 ? k4 : nt > 2 ? k3 : nt > 1 ? k2 : nvfp4_swiglu();
+}
+#endif
+
+const Kernel& bf16(int nt) {
+    constexpr int B = (int) Format::Bf16, RS_B = 64, CH_B = 128;
+    static const Kernel k1 = make_kernel<B, RS_B, 1, CH_B, ST, 1, MW>(), k2 = make_kernel<B, RS_B, 1, CH_B, ST, 2, MW>(),
+                        k4 = make_kernel<B, RS_B, 1, CH_B, ST, 2, MW, 2>(), k8 = make_kernel<B, RS_B, 1, CH_B, ST, 2, MW, 4>();
+    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+}
+
+const Kernel& q8(int nt) {
+    constexpr int Q = (int) Format::Q8, RS_Q = 64, CH_Q = 128;
+    static const Kernel k1 = make_kernel<Q, RS_Q, 1, CH_Q, ST, 1, MW>(), k2 = make_kernel<Q, RS_Q, 1, CH_Q, ST, 2, MW>(),
+                        k4 = make_kernel<Q, RS_Q, 1, CH_Q, ST, 2, MW, 2>(), k8 = make_kernel<Q, RS_Q, 1, CH_Q, ST, 2, MW, 4>();
+    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+}
+
 }  // namespace basalt::kernels::wgemm::detail
