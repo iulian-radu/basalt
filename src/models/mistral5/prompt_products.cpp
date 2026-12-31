@@ -201,7 +201,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const int NE = g.n_expert;
     if (!lat_ready) quantize_latent(lat, rows, st);
     if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);   // (no second card)
-    const int32_t* local_ids = peer_ ? peer_->launch(l, route_act_, ids, rows, st) : ids;
+    const int32_t* local_ids = peer_ ? peer_->launch(l, route_act_, lat, ids, rows, st) : ids;
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),

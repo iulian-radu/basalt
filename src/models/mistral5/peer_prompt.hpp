@@ -28,6 +28,8 @@ public:
     bool eligible() const { return eligible_; }
     /// True after begin() succeeded for the current prompt read.
     bool active() const { return active_; }
+    /// True when any peer card uses the MMQ MXFP4 backend (needs float `lat` input).
+    bool has_mmq() const { return any_mmq_; }
     /// True when expert (l, e) is executed on a peer card instead of staged on the main card.
     bool owns(int l, int e) const;
 

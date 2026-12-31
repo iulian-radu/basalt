@@ -3,6 +3,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
@@ -77,16 +78,18 @@ bool PeerPrompt::init(std::string& err) {
                               c.device, major, minor);
         }
         cudaDeviceGetAttribute(&c.sm_count, cudaDevAttrMultiProcessorCount, c.device);
-        int a01 = 0, a10 = 0;
-        if (cudaDeviceCanAccessPeer(&a01, main_dev, c.device) != cudaSuccess) (void) cudaGetLastError();
-        if (cudaDeviceCanAccessPeer(&a10, c.device, main_dev) != cudaSuccess) (void) cudaGetLastError();
-        c.p2p = (a01 != 0 && a10 != 0);
-        if (!c.p2p) all_p2p_ = false;
         c.supported = true;
         any_supported = true;
         cudaSetDevice(c.device);
         ok = cudaStreamCreateWithFlags(&c.st, cudaStreamNonBlocking) == cudaSuccess &&
              cudaEventCreateWithFlags(&c.done, cudaEventDisableTiming) == cudaSuccess;
+        if (ok) {
+            cudaSetDevice(main_dev);
+            c.p2p = core::enable_peer_access_pair(main_dev, c.device) &&
+                    core::enable_peer_access_pair(c.device, main_dev) &&
+                    core::peer_copy_verified(c.device, c.st);
+            if (!c.p2p) all_p2p_ = false;
+        }
     }
     cudaSetDevice(main_dev);
     if (!ok) {
@@ -445,7 +448,7 @@ const int32_t* PeerPrompt::launch(int l, const void* xq_lat, const float* lat, c
         if (c.mmq_backend) {
             const int64_t P = (int64_t) n * k;
             if (n < rows) {
-                // MMQ q8_1 layout is block-major: [q8_blocks(LT)][rows] blocks of 36 B (block_q8_1_mmq is 144 B / 128 vals).
+                // MMQ q8_1 layout is block-major: [q8_blocks(LT)][rows] blocks of 144 B (block_q8_1_mmq per 128 vals).
                 const int64_t nblk = mmq::q8_blocks(LT);
                 const size_t blk_b = (mmq::q8_bytes(2, LT) - mmq::q8_bytes(1, LT)) / (size_t) std::max<int64_t>(nblk, 1);
                 ck(cudaMemcpy2DAsync(c.xq_slice, (size_t) n * blk_b,
