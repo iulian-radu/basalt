@@ -10,8 +10,7 @@ namespace {
 
 constexpr int kThreads = 256;
 
-__global__ void __launch_bounds__(kThreads) peer_relu2_cap_kernel(const float* __restrict__ in,
-                                                                 float* __restrict__ out, int64_t n, float cap) {
+__global__ void __launch_bounds__(kThreads) peer_relu2_cap_kernel(const float* in, float* out, int64_t n, float cap) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float v = cap * tanhf(in[i] / cap);
