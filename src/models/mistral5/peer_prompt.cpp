@@ -85,9 +85,9 @@ bool PeerPrompt::init(std::string& err) {
              cudaEventCreateWithFlags(&c.done, cudaEventDisableTiming) == cudaSuccess;
         if (ok) {
             cudaSetDevice(main_dev);
+            // enable_peer_access_pair already runs DMA/UVA probes in both directions (src/core/card_link.cpp).
             c.p2p = core::enable_peer_access_pair(main_dev, c.device) &&
-                    core::enable_peer_access_pair(c.device, main_dev) &&
-                    core::peer_copy_verified(c.device, c.st);
+                    core::enable_peer_access_pair(c.device, main_dev);
             if (!c.p2p) all_p2p_ = false;
         }
     }
